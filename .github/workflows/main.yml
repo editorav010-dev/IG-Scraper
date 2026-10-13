@@ -2,7 +2,7 @@ name: Instagram Scraper Pipeline
 
 on:
   schedule:
-    - cron: '*/30 * * * *' 
+    - cron: '0,30 * * * *' # Explicitly runs at minute 0 and minute 30 of every hour
   workflow_dispatch:
 
 jobs:
@@ -28,13 +28,13 @@ jobs:
         env:
           SESSION_ID: ${{ secrets.SESSION_ID }}
           THREAD_ID: ${{ secrets.THREAD_ID }}
-          GDRIVE_CLIENT_ID: ${{ secrets.CLIENT_ID }}
-          GDRIVE_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
-          GDRIVE_REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
         run: python bot.py
 
       - name: Save Deduplication Database
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
-          commit_message: "Update processed shortcodes database [skip ci]"
+          commit_message: "Update processed shortcodes database" # Removed [skip ci] to keep the cron scheduler awake
           file_pattern: "processed_shortcodes.json"
