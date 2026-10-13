@@ -1,0 +1,39 @@
+name: Instagram Scraper Pipeline
+
+on:
+  schedule:
+    - cron: '0 * * * *' # Runs at minute 0 of every hour
+  workflow_dispatch: # Adds a button to trigger it manually for testing
+
+jobs:
+  scrape-and-upload:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Required to commit the state file back
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dependencies
+        run: |
+          pip install instagrapi instaloader opencv-python-headless google-api-python-client
+
+      - name: Run Automation Script
+        env:
+          SESSION_ID: ${{ secrets.SESSION_ID }}
+          THREAD_ID: ${{ secrets.THREAD_ID }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
+        run: python bot.py
+
+      - name: Save State to Repository
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "Auto-update last seen message ID"
+          file_pattern: "last_seen.txt"
