@@ -12,7 +12,7 @@ from googleapiclient.http import MediaFileUpload
 # --- Configuration & Secrets ---
 SESSION_ID = os.environ['SESSION_ID']
 THREAD_ID = int(os.environ['THREAD_ID'])
-GDRIVE_FOLDER_ID = os.environ['GDRIVE_FOLDER_ID']
+GDRIVE_PARENT_ID = os.environ['GDRIVE_FOLDER_ID']
 DB_FILE = "processed_shortcodes.json"
 
 # --- 1. Google Drive Authentication ---
@@ -25,6 +25,31 @@ creds = Credentials(
     scopes=['https://www.googleapis.com/auth/drive']
 )
 drive_service = build('drive', 'v3', credentials=creds)
+
+def get_or_create_subfolder(folder_name, parent_id):
+    """Finds or creates a subfolder inside the designated parent folder."""
+    query = (
+        f"mimeType = 'application/vnd.google-apps.folder' and "
+        f"name = '{folder_name}' and "
+        f"'{parent_id}' in parents and "
+        f"trashed = false"
+    )
+    results = drive_service.files().list(q=query, spaces='drive', fields='files(id, name)').execute()
+    files = results.get('files', [])
+    if files:
+        return files[0]['id']
+    
+    file_metadata = {
+        'name': folder_name,
+        'mimeType': 'application/vnd.google-apps.folder',
+        'parents': [parent_id]
+    }
+    folder = drive_service.files().create(body=file_metadata, fields='id').execute()
+    print(f"Created new Drive subfolder: '{folder_name}'")
+    return folder['id']
+
+# Get or create the dedicated folder for Reel frames
+REELS_FOLDER_ID = get_or_create_subfolder("Reels_Frames", GDRIVE_PARENT_ID)
 
 # --- 2. Instagram & Instaloader Initialization ---
 cl = Client()
@@ -45,13 +70,11 @@ if os.path.exists(DB_FILE):
             processed_shortcodes = set(json.load(f))
         except json.JSONDecodeError:
             processed_shortcodes = set()
-    is_initial_backfill = False
-    fetch_amount = 25  # Light check for recent messages
+    fetch_amount = 100  # Checks the last 100 messages every 30 minutes
     print(f"Loaded database: {len(processed_shortcodes)} existing posts tracked.")
 else:
     processed_shortcodes = set()
-    is_initial_backfill = True
-    fetch_amount = 100000  # Backfill everything since group creation
+    fetch_amount = 100000  # First run backfills everything
     print("No database found. Starting FULL HISTORICAL BACKFILL...")
 
 # --- 4. Message Extraction ---
@@ -64,7 +87,7 @@ regex_dict = re.compile(r"'code':\s*'([A-Za-z0-9_-]+)'")
 
 new_shortcodes = []
 
-# Process in chronological order (oldest to newest)
+# Process chronological order (oldest to newest)
 for msg in reversed(messages):
     try:
         msg_str = str(msg.model_dump())
@@ -73,10 +96,11 @@ for msg in reversed(messages):
         
     found_codes = regex_url.findall(msg_str) + regex_dict.findall(msg_str)
     for code in found_codes:
+        # STRICT DEDUPLICATION: Ignores anything previously logged or already queued
         if code not in processed_shortcodes and code not in new_shortcodes:
             new_shortcodes.append(code)
 
-print(f"Identified {len(new_shortcodes)} new unique posts/reels to extract.")
+print(f"Identified {len(new_shortcodes)} genuinely new posts/reels to extract.")
 
 # --- 5. Download, Frame Extract & Upload Pipeline ---
 os.makedirs("downloads", exist_ok=True)
@@ -87,12 +111,12 @@ for index, shortcode in enumerate(new_shortcodes, start=1):
         post = instaloader.Post.from_shortcode(L.context, shortcode)
         L.download_post(post, target="downloads")
         
-        # Scan temporary folder for media
         for filename in os.listdir("downloads"):
             filepath = os.path.join("downloads", filename)
             upload_path = None
+            target_folder_id = GDRIVE_PARENT_ID
             
-            # If reel/video: extract middle frame, delete original mp4
+            # Case 1: Video/Reel -> Extract middle frame, target the Reels_Frames folder
             if filename.endswith(".mp4"):
                 cap = cv2.VideoCapture(filepath)
                 total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -102,42 +126,42 @@ for index, shortcode in enumerate(new_shortcodes, start=1):
                     if success:
                         upload_path = filepath.replace(".mp4", ".jpg")
                         cv2.imwrite(upload_path, frame)
+                        target_folder_id = REELS_FOLDER_ID  # Route to Reels subfolder
                 cap.release()
                 if os.path.exists(filepath):
-                    os.remove(filepath)
+                    os.remove(filepath)  # Immediately delete original video
             
-            # If standard photo
+            # Case 2: Standard Post Image -> target the parent folder
             elif filename.endswith((".jpg", ".webp")):
                 upload_path = filepath
+                target_folder_id = GDRIVE_PARENT_ID
                 
-            # Upload extracted image to Google Drive
+            # Execute upload
             if upload_path and os.path.exists(upload_path):
                 file_metadata = {
                     'name': f"{shortcode}_{os.path.basename(upload_path)}",
-                    'parents': [GDRIVE_FOLDER_ID]
+                    'parents': [target_folder_id]
                 }
                 media = MediaFileUpload(upload_path, mimetype='image/jpeg')
                 drive_service.files().create(body=file_metadata, media_body=media, fields='id').execute()
-                print(f"Successfully uploaded: {file_metadata['name']}")
+                print(f"Uploaded to Drive: {file_metadata['name']}")
                 os.remove(upload_path)
 
-        # Mark shortcode as completed in memory
+        # Mark shortcode as processed
         processed_shortcodes.add(shortcode)
-        
-        # Rate limit safety delay
-        time.sleep(2)
+        time.sleep(2)  # Protective throttle
 
     except Exception as e:
         print(f"Error handling {shortcode}: {e}")
 
-# Clean up downloads folder
+# Clean up downloads folder leftovers
 for extra in os.listdir("downloads"):
     try:
         os.remove(os.path.join("downloads", extra))
     except:
         pass
 
-# --- 6. Commit State to Database ---
+# --- 6. Synchronize State ---
 with open(DB_FILE, "w") as f:
     json.dump(list(processed_shortcodes), f, indent=2)
 
