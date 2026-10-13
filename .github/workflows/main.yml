@@ -5,6 +5,11 @@ on:
     - cron: '0,30 * * * *'
   workflow_dispatch:
 
+# This physically blocks overlapping runs
+concurrency:
+  group: "scraper-bot"
+  cancel-in-progress: false
+
 jobs:
   scrape-and-upload:
     runs-on: ubuntu-latest
