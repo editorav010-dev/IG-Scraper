@@ -1,2 +1,1 @@
-# IG-Scraper
-This repository contains automation scripts that extract memes, images, and posts from an Instagram group chat and upload them to a Google Drive folder for storage.
+This comprehensive software repository contains a collection of custom automation scripts specifically engineered to systematically extract various memes, images, and user-generated posts shared within a designated Instagram group chat, automatically download all the associated media files, and seamlessly upload them directly into a pre-configured Google Drive folder for centralized storage.
