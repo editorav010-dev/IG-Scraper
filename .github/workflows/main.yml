@@ -29,9 +29,9 @@ jobs:
           SESSION_ID: ${{ secrets.SESSION_ID }}
           THREAD_ID: ${{ secrets.THREAD_ID }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
-          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
-          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
-          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_CLIENT_ID: ${{ secrets.CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
         run: python bot.py
 
       - name: Save State to Repository
