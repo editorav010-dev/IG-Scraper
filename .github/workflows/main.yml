@@ -2,7 +2,7 @@ name: Instagram Scraper Pipeline
 
 on:
   schedule:
-    - cron: '*/30 * * * *' # Automatically runs every 30 minutes
+    - cron: '*/30 * * * *' 
   workflow_dispatch:
 
 jobs:
@@ -28,7 +28,6 @@ jobs:
         env:
           SESSION_ID: ${{ secrets.SESSION_ID }}
           THREAD_ID: ${{ secrets.THREAD_ID }}
-          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           GDRIVE_CLIENT_ID: ${{ secrets.CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
