@@ -2,14 +2,14 @@ name: Instagram Scraper Pipeline
 
 on:
   schedule:
-    - cron: '0 * * * *' # Runs at minute 0 of every hour
-  workflow_dispatch: # Adds a button to trigger it manually for testing
+    - cron: '*/30 * * * *' # Automatically runs every 30 minutes
+  workflow_dispatch:
 
 jobs:
   scrape-and-upload:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Required to commit the state file back
+      contents: write
 
     steps:
       - name: Checkout Repository
@@ -22,7 +22,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          pip install instagrapi instaloader opencv-python-headless google-api-python-client
+          pip install instagrapi instaloader opencv-python-headless google-api-python-client google-auth
 
       - name: Run Automation Script
         env:
@@ -34,8 +34,8 @@ jobs:
           GDRIVE_REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
         run: python bot.py
 
-      - name: Save State to Repository
+      - name: Save Deduplication Database
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
-          commit_message: "Auto-update last seen message ID"
-          file_pattern: "last_seen.txt"
+          commit_message: "Update processed shortcodes database [skip ci]"
+          file_pattern: "processed_shortcodes.json"
