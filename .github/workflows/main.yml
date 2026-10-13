@@ -38,3 +38,4 @@ jobs:
         with:
           commit_message: "Update processed shortcodes database" # Removed [skip ci] to keep the cron scheduler awake
           file_pattern: "processed_shortcodes.json"
+# Kickstarting the scheduler
