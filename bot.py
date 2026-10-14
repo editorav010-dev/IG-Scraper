@@ -72,7 +72,7 @@ if os.path.exists(DB_FILE):
             processed_shortcodes = set(json.load(f))
         except json.JSONDecodeError:
             processed_shortcodes = set()
-    fetch_amount = 100
+    fetch_amount = 300
     print(f"Loaded database: {len(processed_shortcodes)} existing posts tracked.")
 else:
     processed_shortcodes = set()
