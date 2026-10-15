@@ -14,7 +14,7 @@ from googleapiclient.http import MediaFileUpload
 SESSION_ID = os.environ['SESSION_ID']
 THREAD_ID = int(os.environ['THREAD_ID'])
 DB_FILE = "processed_shortcodes.json"
-FETCH_MESSAGE_DEPTH = 150  # Wide window to capture an entire 24h cycle
+FETCH_MESSAGE_DEPTH = 500  # Wide window to capture an entire 24h cycle
 
 # --- 1. Google Drive Setup ---
 creds = Credentials(
