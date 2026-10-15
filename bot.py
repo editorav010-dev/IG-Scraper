@@ -95,66 +95,101 @@ print(f"Total new posts discovered in 24h window: {total_items}. Starting humani
 # --- 5. Download & Upload Pipeline ---
 os.makedirs("downloads", exist_ok=True)
 
-for index, shortcode in enumerate(items_to_process, start=1):
-    try:
-        print(f"[{index}/{total_items}] Processing shortcode: {shortcode}")
-        post = instaloader.Post.from_shortcode(L.context, shortcode)
-        L.download_post(post, target="downloads")
-        
-        for filename in os.listdir("downloads"):
-            filepath = os.path.join("downloads", filename)
-            upload_path = None
-            target_folder_id = PARENT_FOLDER_ID
+# Initialize feedback counters
+scraped_reels = 0
+scraped_posts = 0
+
+# Wrap the execution in a master Try/Except block to catch catastrophic failures
+try:
+    for index, shortcode in enumerate(items_to_process, start=1):
+        try:
+            print(f"[{index}/{total_items}] Processing shortcode: {shortcode}")
+            post = instaloader.Post.from_shortcode(L.context, shortcode)
+            L.download_post(post, target="downloads")
             
-            if filename.endswith(".mp4"):
-                cap = cv2.VideoCapture(filepath)
-                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                if total_frames > 0:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_frames / 2))
-                    success, frame = cap.read()
-                    if success:
-                        upload_path = filepath.replace(".mp4", ".jpg")
-                        cv2.imwrite(upload_path, frame)
-                        target_folder_id = REELS_FOLDER_ID
-                cap.release()
-                if os.path.exists(filepath):
-                    os.remove(filepath)
-            
-            elif filename.endswith((".jpg", ".webp")):
-                upload_path = filepath
+            for filename in os.listdir("downloads"):
+                filepath = os.path.join("downloads", filename)
+                upload_path = None
+                target_folder_id = PARENT_FOLDER_ID
                 
-            if upload_path and os.path.exists(upload_path):
-                file_metadata = {
-                    'name': f"{shortcode}_{os.path.basename(upload_path)}",
-                    'parents': [target_folder_id]
-                }
-                media = MediaFileUpload(upload_path, mimetype='image/jpeg')
-                drive_service.files().create(body=file_metadata, media_body=media, fields='id').execute()
-                os.remove(upload_path)
+                if filename.endswith(".mp4"):
+                    scraped_reels += 1  # Increment Reel Counter
+                    cap = cv2.VideoCapture(filepath)
+                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    if total_frames > 0:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_frames / 2))
+                        success, frame = cap.read()
+                        if success:
+                            upload_path = filepath.replace(".mp4", ".jpg")
+                            cv2.imwrite(upload_path, frame)
+                            target_folder_id = REELS_FOLDER_ID
+                    cap.release()
+                    if os.path.exists(filepath):
+                        os.remove(filepath)
+                
+                elif filename.endswith((".jpg", ".webp")):
+                    scraped_posts += 1  # Increment Post Counter
+                    upload_path = filepath
+                    
+                if upload_path and os.path.exists(upload_path):
+                    file_metadata = {
+                        'name': f"{shortcode}_{os.path.basename(upload_path)}",
+                        'parents': [target_folder_id]
+                    }
+                    media = MediaFileUpload(upload_path, mimetype='image/jpeg')
+                    drive_service.files().create(body=file_metadata, media_body=media, fields='id').execute()
+                    os.remove(upload_path)
 
-        # Mark processed and save immediately to prevent duplicates on interrupt
-        processed_shortcodes.add(shortcode)
-        save_database()
+            # Mark processed and save immediately
+            processed_shortcodes.add(shortcode)
+            save_database()
 
-        # Humanized Pacing Controls
-        if index % 5 == 0 and index < total_items:
-            cooldown = random.uniform(35.0, 60.0)
-            print(f"Pacing checkpoint ({index}/{total_items}): Resting for {cooldown:.1f}s...")
-            time.sleep(cooldown)
-        else:
-            jitter = random.uniform(7.0, 15.0)
-            time.sleep(jitter)
+            # Humanized Pacing Controls
+            if index % 5 == 0 and index < total_items:
+                cooldown = random.uniform(35.0, 60.0)
+                print(f"Pacing checkpoint ({index}/{total_items}): Resting for {cooldown:.1f}s...")
+                time.sleep(cooldown)
+            else:
+                jitter = random.uniform(7.0, 15.0)
+                time.sleep(jitter)
 
-    except Exception as e:
-        print(f"Skipping {shortcode} due to error: {e}")
-        # Brief backoff on individual failure
-        time.sleep(random.uniform(10.0, 20.0))
+        except Exception as e:
+            print(f"Skipping {shortcode} due to error: {e}")
+            time.sleep(random.uniform(10.0, 20.0))
 
-# Cleanup lingering files
-for extra in os.listdir("downloads"):
+    # --- SUCCESS FEEDBACK MESSAGE ---
+    total_scraped = scraped_reels + scraped_posts
+    
+    # We only send a message if actual memes were downloaded to prevent spamming the GC on empty days
+    if total_scraped > 0:
+        success_msg = (
+            f"🤖 [Bot Auto-Reply]\n"
+            f"✅ 24h Scraping Session Completed!\n"
+            f"Total New Memes Backed Up: {total_scraped}\n"
+            f"📸 Image Posts: {scraped_posts}\n"
+            f"🎥 Reels: {scraped_reels}"
+        )
+        # Send the direct message to the group chat
+        cl.direct_send(success_msg, thread_ids=[THREAD_ID]) 
+
+except Exception as critical_error:
+    # --- FAILURE FEEDBACK MESSAGE ---
+    error_msg = f"🤖 [Bot Auto-Reply]\n❌ Scraping pipeline failed!\nReason: {str(critical_error)[:120]}"
     try:
-        os.remove(os.path.join("downloads", extra))
+        # Attempt to send the SOS text. This works unless the account itself was banned.
+        cl.direct_send(error_msg, thread_ids=[THREAD_ID])
     except Exception:
-        pass
+        print("Failed to send error message. Account flagged or session expired.")
+    
+    # Re-raise the error so GitHub Actions correctly marks the workflow as "Failed"
+    raise
 
-print("24-Hour pipeline execution successfully finished.")
+finally:
+    # Cleanup lingering files whether it succeeded or failed
+    for extra in os.listdir("downloads"):
+        try:
+            os.remove(os.path.join("downloads", extra))
+        except Exception:
+            pass
+
+    print("24-Hour pipeline execution safely closed.")
