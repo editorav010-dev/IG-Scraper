@@ -2,59 +2,7 @@ name: Instagram Scraper Pipeline
 
 on:
   schedule:
-    - cron: '0,30 * * * *'
-  workflow_dispatch:
-
-# Physically blocks overlapping runs to prevent duplicate files
-concurrency:
-  group: "scraper-bot"
-  cancel-in-progress: false
-
-jobs:
-  scrape-and-upload:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Dependencies
-        run: |
-          pip install instagrapi instaloader opencv-python-headless google-api-python-client google-auth
-
-      - name: Connect to Phone Tunnel
-        uses: tailscale/github-action@v3
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:scraper
-          args: --exit-node=${{ secrets.TAILSCALE_IP }}
-
-      - name: Run Automation Script
-        env:
-          SESSION_ID: ${{ secrets.SESSION_ID }}
-          THREAD_ID: ${{ secrets.THREAD_ID }}
-          GDRIVE_CLIENT_ID: ${{ secrets.CLIENT_ID }}
-          GDRIVE_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
-          GDRIVE_REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
-        run: python bot.py
-
-      - name: Save Deduplication Database
-        uses: stefanzweifel/git-auto-commit-action@v5
-        with:
-          commit_message: "Update processed shortcodes database"
-          file_pattern: "processed_shortcodes.json"name: Instagram Scraper Pipeline
-
-on:
-  schedule:
-    - cron: '0,30 * * * *'
+    - cron: '0 */4 * * *'
   workflow_dispatch:
 
 # Physically blocks overlapping runs to prevent duplicate files
