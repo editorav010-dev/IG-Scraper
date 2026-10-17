@@ -14,7 +14,7 @@ from googleapiclient.http import MediaFileUpload
 SESSION_ID = os.environ['SESSION_ID']
 THREAD_ID = int(os.environ['THREAD_ID'])
 DB_FILE = "processed_shortcodes.json"
-FETCH_MESSAGE_DEPTH = 600  # Wide window to capture an entire 24h cycle
+MAX_PAGES = 10  # Safety cap: Never fetch more than 200 messages total (10 pages x 20)
 
 # --- 1. Google Drive Setup ---
 creds = Credentials(
@@ -73,6 +73,7 @@ def save_database():
 # --- 4. Smart Incremental Extraction (LIFO Boundary Pagination) ---
 print("Starting smart incremental fetch...")
 
+MAX_PAGES = 10  # Safety cap: Never fetch more than 200 messages total (10 pages x 20)
 regex_url = re.compile(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)")
 regex_dict = re.compile(r"'code':\s*'([A-Za-z0-9_-]+)'")
 
@@ -81,14 +82,14 @@ hit_boundary = False
 cursor = None
 page_count = 1
 
-while not hit_boundary:
-    print(f"Fetching chat page {page_count} (20 messages)...")
+# The updated line goes exactly here:
+while not hit_boundary and page_count <= MAX_PAGES:
+    print(f"Fetching chat page {page_count} (up to 20 messages)...")
     params = {"visual_message_return_type": "unseen", "direction": "older", "limit": 20}
     if cursor:
         params["cursor"] = cursor
         
     try:
-        # Manually control pagination to prevent the library from bursting requests
         response = cl.private_request(f"direct_v2/threads/{THREAD_ID}/", params=params)
         thread_data = response.get("thread", {})
         messages = thread_data.get("items", [])
@@ -117,16 +118,13 @@ while not hit_boundary:
             break
             
         page_count += 1
-        # Humanized pause between fetching pages
         time.sleep(random.uniform(4.0, 8.0))
         
     except Exception as e:
         print(f"Error fetching page {page_count}: {e}")
         break
 
-# Reverse to process chronologically (oldest to newest)
 items_to_process.reverse() 
-
 total_items = len(items_to_process)
 print(f"Total genuinely new posts discovered: {total_items}. Starting downloads...")
 # --- 5. Download & Upload Pipeline ---
