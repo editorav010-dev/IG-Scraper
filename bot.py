@@ -70,28 +70,65 @@ def save_database():
     with open(DB_FILE, "w") as f:
         json.dump(list(processed_shortcodes), f, indent=2)
 
-# --- 4. Message Extraction (All New Posts in 24h Processed) ---
-print(f"Scanning chat history (fetching last {FETCH_MESSAGE_DEPTH} messages)...")
-messages = cl.direct_messages(THREAD_ID, amount=FETCH_MESSAGE_DEPTH)
+# --- 4. Smart Incremental Extraction (LIFO Boundary Pagination) ---
+print("Starting smart incremental fetch...")
 
 regex_url = re.compile(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)")
 regex_dict = re.compile(r"'code':\s*'([A-Za-z0-9_-]+)'")
 
 items_to_process = []
-for msg in reversed(messages):
-    try:
-        msg_str = str(msg.model_dump())
-    except Exception:
-        msg_str = str(msg)
+hit_boundary = False
+cursor = None
+page_count = 1
+
+while not hit_boundary:
+    print(f"Fetching chat page {page_count} (20 messages)...")
+    params = {"visual_message_return_type": "unseen", "direction": "older", "limit": 20}
+    if cursor:
+        params["cursor"] = cursor
         
-    found_codes = regex_url.findall(msg_str) + regex_dict.findall(msg_str)
-    for code in found_codes:
-        if code not in processed_shortcodes and code not in items_to_process:
-            items_to_process.append(code)
+    try:
+        # Manually control pagination to prevent the library from bursting requests
+        response = cl.private_request(f"direct_v2/threads/{THREAD_ID}/", params=params)
+        thread_data = response.get("thread", {})
+        messages = thread_data.get("items", [])
+        
+        if not messages:
+            print("No more messages found in thread.")
+            break
+            
+        for msg in messages:
+            msg_str = str(msg)
+            found_codes = regex_url.findall(msg_str) + regex_dict.findall(msg_str)
+            
+            for code in found_codes:
+                if code in processed_shortcodes:
+                    print(f"Boundary reached: Found previously processed shortcode {code}.")
+                    hit_boundary = True
+                    break
+                elif code not in items_to_process:
+                    items_to_process.append(code)
+                    
+            if hit_boundary:
+                break
+                
+        cursor = thread_data.get("oldest_cursor")
+        if not cursor or hit_boundary:
+            break
+            
+        page_count += 1
+        # Humanized pause between fetching pages
+        time.sleep(random.uniform(4.0, 8.0))
+        
+    except Exception as e:
+        print(f"Error fetching page {page_count}: {e}")
+        break
+
+# Reverse to process chronologically (oldest to newest)
+items_to_process.reverse() 
 
 total_items = len(items_to_process)
-print(f"Total new posts discovered in 24h window: {total_items}. Starting humanized processing...")
-
+print(f"Total genuinely new posts discovered: {total_items}. Starting downloads...")
 # --- 5. Download & Upload Pipeline ---
 os.makedirs("downloads", exist_ok=True)
 
