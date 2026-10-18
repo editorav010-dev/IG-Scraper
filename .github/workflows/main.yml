@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -36,6 +38,12 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:scraper
           args: --exit-node=${{ secrets.TAILSCALE_IP }} --accept-dns=false
+          
+      - name: Verify Residential IP
+        run: |
+          echo "Public IP being sent to Meta:"
+          curl -s https://api.ipify.org
+          echo ""
 
       - name: Run Automation Script
         env:
@@ -44,7 +52,13 @@ jobs:
           GDRIVE_CLIENT_ID: ${{ secrets.CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
           GDRIVE_REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
-        run: python bot.py
+        run: python -u bot.py
+
+      - name: Sync Remote Changes
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+          git pull --rebase origin main
 
       - name: Save Deduplication Database
         uses: stefanzweifel/git-auto-commit-action@v5
