@@ -13,8 +13,8 @@ from googleapiclient.http import MediaFileUpload
 # --- Configuration & Secrets ---
 SESSION_ID = os.environ['SESSION_ID']
 THREAD_ID = int(os.environ['THREAD_ID'])
+RUN_NUMBER = os.environ.get('GITHUB_RUN_NUMBER', 'Manual')
 DB_FILE = "processed_shortcodes.json"
-MAX_PAGES = 10  # Safety cap: Never fetch more than 200 messages total (10 pages x 20)
 
 # --- 1. Google Drive Setup ---
 creds = Credentials(
@@ -44,7 +44,24 @@ def get_or_create_folder(folder_name, parent_id=None):
 PARENT_FOLDER_ID = get_or_create_folder("IG_SCRAPPED_MEMES")
 REELS_FOLDER_ID = get_or_create_folder("Reels_Frames", PARENT_FOLDER_ID)
 
-# --- 2. Instagram Initialization (Tailscale handles OS-level tunnel) ---
+def get_drive_file_count():
+    query = f"('{PARENT_FOLDER_ID}' in parents or '{REELS_FOLDER_ID}' in parents) and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
+    page_token = None
+    count = 0
+    while True:
+        response = drive_service.files().list(
+            q=query, spaces='drive', fields='nextPageToken, files(id)', 
+            pageSize=1000, pageToken=page_token
+        ).execute()
+        count += len(response.get('files', []))
+        page_token = response.get('nextPageToken', None)
+        if not page_token:
+            break
+    return count
+
+before_count = get_drive_file_count()
+
+# --- 2. Instagram Initialization ---
 cl = Client()
 cl.login_by_sessionid(SESSION_ID)
 
@@ -70,10 +87,10 @@ def save_database():
     with open(DB_FILE, "w") as f:
         json.dump(list(processed_shortcodes), f, indent=2)
 
-# --- 4. Smart Incremental Extraction (LIFO Boundary Pagination) ---
+# --- 4. Smart Incremental Extraction (LIFO Boundary) ---
 print("Starting smart incremental fetch...")
 
-MAX_PAGES = 10  # Safety cap: Never fetch more than 200 messages total (10 pages x 20)
+MAX_PAGES = 10
 regex_url = re.compile(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)")
 regex_dict = re.compile(r"'code':\s*'([A-Za-z0-9_-]+)'")
 
@@ -82,7 +99,6 @@ hit_boundary = False
 cursor = None
 page_count = 1
 
-# The updated line goes exactly here:
 while not hit_boundary and page_count <= MAX_PAGES:
     print(f"Fetching chat page {page_count} (up to 20 messages)...")
     params = {"visual_message_return_type": "unseen", "direction": "older", "limit": 20}
@@ -95,7 +111,6 @@ while not hit_boundary and page_count <= MAX_PAGES:
         messages = thread_data.get("items", [])
         
         if not messages:
-            print("No more messages found in thread.")
             break
             
         for msg in messages:
@@ -104,7 +119,7 @@ while not hit_boundary and page_count <= MAX_PAGES:
             
             for code in found_codes:
                 if code in processed_shortcodes:
-                    print(f"Boundary reached: Found previously processed shortcode {code}.")
+                    print(f"Boundary reached: Found processed shortcode {code}.")
                     hit_boundary = True
                     break
                 elif code not in items_to_process:
@@ -127,14 +142,13 @@ while not hit_boundary and page_count <= MAX_PAGES:
 items_to_process.reverse() 
 total_items = len(items_to_process)
 print(f"Total genuinely new posts discovered: {total_items}. Starting downloads...")
+
 # --- 5. Download & Upload Pipeline ---
 os.makedirs("downloads", exist_ok=True)
 
-# Initialize feedback counters
 scraped_reels = 0
 scraped_posts = 0
 
-# Wrap the execution in a master Try/Except block to catch catastrophic failures
 try:
     for index, shortcode in enumerate(items_to_process, start=1):
         try:
@@ -148,7 +162,7 @@ try:
                 target_folder_id = PARENT_FOLDER_ID
                 
                 if filename.endswith(".mp4"):
-                    scraped_reels += 1  # Increment Reel Counter
+                    scraped_reels += 1
                     cap = cv2.VideoCapture(filepath)
                     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
                     if total_frames > 0:
@@ -163,68 +177,94 @@ try:
                         os.remove(filepath)
                 
                 elif filename.endswith((".jpg", ".webp")):
-                    scraped_posts += 1  # Increment Post Counter
+                    scraped_posts += 1
                     upload_path = filepath
                     
                 if upload_path and os.path.exists(upload_path):
-                    file_metadata = {
-                        'name': f"{shortcode}_{os.path.basename(upload_path)}",
-                        'parents': [target_folder_id]
-                    }
-                    media = MediaFileUpload(upload_path, mimetype='image/jpeg')
-                    drive_service.files().create(body=file_metadata, media_body=media, fields='id').execute()
+                    target_name = f"{shortcode}_{os.path.basename(upload_path)}"
+                    check_q = f"'{target_folder_id}' in parents and name = '{target_name}' and trashed = false"
+                    existing_drive_files = drive_service.files().list(q=check_q, spaces='drive', fields='files(id)').execute().get('files', [])
+                    
+                    if existing_drive_files:
+                        print(f"File {target_name} already exists. Skipping upload.")
+                    else:
+                        file_metadata = {'name': target_name, 'parents': [target_folder_id]}
+                        media = MediaFileUpload(upload_path, mimetype='image/jpeg')
+                        drive_service.files().create(body=file_metadata, media_body=media, fields='id').execute()
+                    
                     os.remove(upload_path)
 
-            # Mark processed and save immediately
             processed_shortcodes.add(shortcode)
             save_database()
 
-            # Humanized Pacing Controls
             if index % 5 == 0 and index < total_items:
                 cooldown = random.uniform(35.0, 60.0)
-                print(f"Pacing checkpoint ({index}/{total_items}): Resting for {cooldown:.1f}s...")
+                print(f"Pacing checkpoint: Resting for {cooldown:.1f}s...")
                 time.sleep(cooldown)
             else:
-                jitter = random.uniform(7.0, 15.0)
-                time.sleep(jitter)
+                time.sleep(random.uniform(7.0, 15.0))
 
         except Exception as e:
             print(f"Skipping {shortcode} due to error: {e}")
             time.sleep(random.uniform(10.0, 20.0))
 
-    # --- SUCCESS FEEDBACK MESSAGE ---
+    # --- 6. End-of-Run Drive Deduplication Sweep ---
+    def cleanup_drive_folder_duplicates(folder_id, folder_label="Folder"):
+        query = f"'{folder_id}' in parents and trashed = false"
+        page_token = None
+        grouped_files = {}
+
+        while True:
+            response = drive_service.files().list(
+                q=query, spaces='drive', fields='nextPageToken, files(id, name, createdTime)', pageToken=page_token
+            ).execute()
+
+            for item in response.get('files', []):
+                grouped_files.setdefault(item['name'], []).append(item)
+
+            page_token = response.get('nextPageToken', None)
+            if not page_token:
+                break
+
+        removed_count = 0
+        for fname, file_list in grouped_files.items():
+            if len(file_list) > 1:
+                file_list.sort(key=lambda x: x.get('createdTime', ''))
+                for duplicate in file_list[1:]:
+                    drive_service.files().delete(fileId=duplicate['id']).execute()
+                    removed_count += 1
+        return removed_count
+
+    dupes_memes = cleanup_drive_folder_duplicates(PARENT_FOLDER_ID, "Memes Folder")
+    dupes_reels = cleanup_drive_folder_duplicates(REELS_FOLDER_ID, "Reels Frames Folder")
+    total_dupes_removed = dupes_memes + dupes_reels
+
+    after_count = get_drive_file_count()
     total_scraped = scraped_reels + scraped_posts
     
-    # We only send a message if actual memes were downloaded to prevent spamming the GC on empty days
+    # --- SUCCESS FEEDBACK MESSAGE ---
     if total_scraped > 0:
         success_msg = (
-            f"🤖 [Bot Auto-Reply]\n"
+            f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
             f"✅ 24h Scraping Session Completed!\n"
-            f"Total New Memes Backed Up: {total_scraped}\n"
-            f"📸 Image Posts: {scraped_posts}\n"
-            f"🎥 Reels: {scraped_reels}"
+            f"📸 Posts: {scraped_posts} | 🎥 Reels: {scraped_reels}\n"
+            f"🗑️ Dupes Resolved: {total_dupes_removed}\n"
+            f"📊 Drive Storage: {before_count} + {total_scraped} - {total_dupes_removed} = {after_count} Total Files\n"
+            f"🔗 Access Folder: https://drive.google.com/drive/folders/{PARENT_FOLDER_ID}"
         )
-        # Send the direct message to the group chat
         cl.direct_send(success_msg, thread_ids=[THREAD_ID]) 
 
 except Exception as critical_error:
-    # --- FAILURE FEEDBACK MESSAGE ---
-    error_msg = f"🤖 [Bot Auto-Reply]\n❌ Scraping pipeline failed!\nReason: {str(critical_error)[:120]}"
+    error_msg = f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n❌ Scraping pipeline failed!\nReason: {str(critical_error)[:120]}"
     try:
-        # Attempt to send the SOS text. This works unless the account itself was banned.
         cl.direct_send(error_msg, thread_ids=[THREAD_ID])
     except Exception:
         print("Failed to send error message. Account flagged or session expired.")
-    
-    # Re-raise the error so GitHub Actions correctly marks the workflow as "Failed"
     raise
 
 finally:
-    # Cleanup lingering files whether it succeeded or failed
     for extra in os.listdir("downloads"):
         try:
             os.remove(os.path.join("downloads", extra))
         except Exception:
             pass
-
-    print("24-Hour pipeline execution safely closed.")
