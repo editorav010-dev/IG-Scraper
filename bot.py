@@ -44,8 +44,8 @@ def get_or_create_folder(folder_name, parent_id=None):
 PARENT_FOLDER_ID = get_or_create_folder("IG_SCRAPPED_MEMES")
 REELS_FOLDER_ID = get_or_create_folder("Reels_Frames", PARENT_FOLDER_ID)
 
-def get_drive_file_count():
-    query = f"('{PARENT_FOLDER_ID}' in parents or '{REELS_FOLDER_ID}' in parents) and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
+def get_folder_file_count(folder_id):
+    query = f"'{folder_id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
     page_token = None
     count = 0
     while True:
@@ -58,8 +58,6 @@ def get_drive_file_count():
         if not page_token:
             break
     return count
-
-before_count = get_drive_file_count()
 
 # --- 2. Instagram Initialization ---
 cl = Client()
@@ -87,7 +85,7 @@ def save_database():
     with open(DB_FILE, "w") as f:
         json.dump(list(processed_shortcodes), f, indent=2)
 
-# --- 4. Smart Incremental Extraction (LIFO Boundary) ---
+# --- 4. Smart Incremental Extraction ---
 print("Starting smart incremental fetch...")
 
 MAX_PAGES = 10
@@ -239,20 +237,24 @@ try:
     dupes_reels = cleanup_drive_folder_duplicates(REELS_FOLDER_ID, "Reels Frames Folder")
     total_dupes_removed = dupes_memes + dupes_reels
 
-    after_count = get_drive_file_count()
-    total_scraped = scraped_reels + scraped_posts
+    # Get Exact Final Drive Counts
+    current_posts = get_folder_file_count(PARENT_FOLDER_ID)
+    current_reels = get_folder_file_count(REELS_FOLDER_ID)
+    total_drive_files = current_posts + current_reels
     
     # --- SUCCESS FEEDBACK MESSAGE ---
-    if total_scraped > 0:
-        success_msg = (
-            f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
-            f"✅ 24h Scraping Session Completed!\n"
-            f"📸 Posts: {scraped_posts} | 🎥 Reels: {scraped_reels}\n"
-            f"🗑️ Dupes Resolved: {total_dupes_removed}\n"
-            f"📊 Drive Storage: {before_count} + {total_scraped} - {total_dupes_removed} = {after_count} Total Files\n"
-            f"🔗 Access Folder: https://drive.google.com/drive/folders/{PARENT_FOLDER_ID}"
-        )
-        cl.direct_send(success_msg, thread_ids=[THREAD_ID]) 
+    # This now runs unconditionally every single time, no matter what.
+    success_msg = (
+        f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
+        f"✅ Session Completed!\n\n"
+        f"Session Actions:\n"
+        f"➕ New Downloads: {scraped_reels} Reels, {scraped_posts} Posts\n"
+        f"🗑️ Dupes Resolved: {total_dupes_removed}\n\n"
+        f"📊 Current Drive Capacity:\n"
+        f"({current_reels} reels frames + {current_posts} posts = {total_drive_files} total currently in the drive)\n\n"
+        f"🔗 Access Folder: https://drive.google.com/drive/folders/{PARENT_FOLDER_ID}"
+    )
+    cl.direct_send(success_msg, thread_ids=[THREAD_ID]) 
 
 except Exception as critical_error:
     error_msg = f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n❌ Scraping pipeline failed!\nReason: {str(critical_error)[:120]}"
