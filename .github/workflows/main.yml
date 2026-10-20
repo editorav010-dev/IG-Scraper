@@ -62,7 +62,15 @@ jobs:
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add processed_shortcodes.json pipeline_state.json device_profile.json || true
-          git diff --staged --quiet || git commit -m "Update scraper state and database [Run #${{ github.run_number }}]"
-          git pull --rebase origin main
-          git push origin main
+          for f in processed_shortcodes.json pipeline_state.json device_profile.json; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            fi
+          done
+          if ! git diff --staged --quiet; then
+            git commit -m "Update scraper state and database [Run #${{ github.run_number }}]"
+            git pull --rebase -X theirs origin main
+            git push origin main
+          else
+            echo "No database or state changes to commit."
+          fi
