@@ -5,7 +5,7 @@ on:
     - cron: '0 */4 * * *'
   workflow_dispatch:
 
-# Physically blocks overlapping runs to prevent duplicate files
+# Physically blocks overlapping runs to prevent duplicate files and DB conflicts
 concurrency:
   group: "scraper-bot"
   cancel-in-progress: false
@@ -29,7 +29,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          pip install instagrapi instaloader opencv-python-headless google-api-python-client google-auth
+          pip install instagrapi requests opencv-python-headless google-api-python-client google-auth
 
       - name: Connect to Phone Tunnel
         uses: tailscale/github-action@v3
@@ -38,12 +38,15 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:scraper
           args: --exit-node=${{ secrets.TAILSCALE_IP }} --accept-dns=false
-          
-      - name: Verify Residential IP
+
+      - name: Fail-Closed Residential IP Gate
         run: |
-          echo "Public IP being sent to Meta:"
-          curl -s https://api.ipify.org
-          echo ""
+          PUBLIC_IP=$(curl -s --max-time 15 https://api.ipify.org || echo "")
+          echo "Public IP being sent to Meta: $PUBLIC_IP"
+          if [ -z "$PUBLIC_IP" ]; then
+            echo "::error::Tailscale exit node failed to return a valid public IP. Aborting to protect account."
+            exit 1
+          fi
 
       - name: Run Automation Script
         env:
@@ -55,13 +58,11 @@ jobs:
         run: python -u bot.py
 
       - name: Sync Remote Changes
+        if: always()
         run: |
           git config --global user.name 'github-actions[bot]'
-          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add processed_shortcodes.json pipeline_state.json device_profile.json || true
+          git diff --staged --quiet || git commit -m "Update scraper state and database [Run #${{ github.run_number }}]"
           git pull --rebase origin main
-
-      - name: Save Deduplication Database
-        uses: stefanzweifel/git-auto-commit-action@v5
-        with:
-          commit_message: "Update processed shortcodes database"
-          file_pattern: "processed_shortcodes.json"
+          git push origin main
