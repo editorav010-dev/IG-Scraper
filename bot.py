@@ -77,7 +77,7 @@ def robust_api_call(func, *args, retries=3, backoff_factor=2, **kwargs):
             time.sleep(sleep_time)
 
 
-# --- Media Extraction Helpers (No Instaloader Required) ---
+# --- Media Extraction Helpers ---
 def find_media_dicts_in_message(obj, found_dict):
     """Recursively extracts native media payloads embedded inside DM messages."""
     if isinstance(obj, dict):
@@ -210,22 +210,45 @@ def main():
         PARENT_FOLDER_ID = get_or_create_folder("IG_SCRAPPED_MEMES")
         REELS_FOLDER_ID = get_or_create_folder("Reels_Frames", PARENT_FOLDER_ID)
 
-        def get_folder_file_count(folder_id):
+        def list_folder_filenames(folder_id):
             query = f"'{folder_id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
             page_token = None
-            count = 0
+            names = []
             while True:
                 response = robust_api_call(drive_service.files().list(
-                    q=query, spaces='drive', fields='nextPageToken, files(id)',
+                    q=query, spaces='drive', fields='nextPageToken, files(name)',
                     pageSize=1000, pageToken=page_token
                 ).execute)
-                count += len(response.get('files', []))
+                for f in response.get('files', []):
+                    names.append(f.get('name', ''))
                 page_token = response.get('nextPageToken', None)
                 if not page_token:
                     break
-            return count
+            return names
 
-        # --- 2. Persistent Instagram Mobile Client Initialization ---
+        # --- 2. Load & Self-Heal Shortcode Database from Google Drive ---
+        processed_shortcodes = set(load_json_safe(DB_FILE, []))
+
+        def save_database():
+            save_json_atomic(DB_FILE, sorted(list(processed_shortcodes)))
+
+        print("Reconciling database with existing Google Drive files...")
+        shortcode_prefix_regex = re.compile(r"^([A-Za-z0-9_-]+)_\d{4}-\d{2}-\d{2}_")
+        drive_filenames = list_folder_filenames(PARENT_FOLDER_ID) + list_folder_filenames(REELS_FOLDER_ID)
+        recovered_from_drive = 0
+        for fname in drive_filenames:
+            match = shortcode_prefix_regex.match(fname)
+            if match:
+                code = match.group(1)
+                if code not in processed_shortcodes:
+                    processed_shortcodes.add(code)
+                    recovered_from_drive += 1
+
+        if recovered_from_drive > 0:
+            print(f"Self-healed database: Recovered {recovered_from_drive} shortcodes already present in Google Drive.")
+            save_database()
+
+        # --- 3. Persistent Instagram Mobile Client Initialization ---
         print("Initializing Instagram Client with persistent hardware profile...")
         cl = Client()
         cl.set_locale("en_IN")
@@ -233,11 +256,9 @@ def main():
         cl.set_timezone_offset(19800)
 
         if RAW_SESSION_INPUT.startswith("{"):
-            # Full mobile settings JSON provided in SESSION_ID secret
             settings_data = json.loads(RAW_SESSION_INPUT)
             cl.set_settings(settings_data)
         else:
-            # Raw sessionid string fallback with persistent Android hardware profile
             clean_sid = urllib.parse.unquote(RAW_SESSION_INPUT)
             saved_device = load_json_safe(DEVICE_FILE, None)
             if saved_device:
@@ -246,17 +267,10 @@ def main():
                 save_json_atomic(DEVICE_FILE, cl.get_settings())
 
             cl.login_by_sessionid(clean_sid)
-            # Save the locked hardware profile (excluding sensitive cookies)
             device_only = cl.get_settings()
             device_only["cookies"] = {}
             device_only["authorization_data"] = {}
             save_json_atomic(DEVICE_FILE, device_only)
-
-        # --- 3. Load Persistent Shortcode Database ---
-        processed_shortcodes = set(load_json_safe(DB_FILE, []))
-
-        def save_database():
-            save_json_atomic(DB_FILE, list(processed_shortcodes))
 
         # --- 4. Smart Incremental Extraction (LIFO Boundary + Auth Gate) ---
         print(f"Starting smart incremental fetch (MAX_PAGES={MAX_PAGES})...")
@@ -275,7 +289,6 @@ def main():
             if cursor:
                 params["cursor"] = cursor
 
-            # Notice: Auth errors (LoginRequired / 403) are NOT swallowed here; they raise immediately!
             response = robust_api_call(cl.private_request, f"direct_v2/threads/{THREAD_ID}/", params=params)
             thread_data = response.get("thread", {})
             messages = thread_data.get("items", [])
@@ -285,7 +298,6 @@ def main():
                 break
 
             for msg in messages:
-                # Cache any embedded media dictionaries so we don't need extra API calls
                 find_media_dicts_in_message(msg, dm_media_cache)
 
                 msg_str = str(msg)
@@ -336,6 +348,17 @@ def main():
                 for slide in slides:
                     base_filename = f"{shortcode}_{ts_str}{slide['suffix']}.jpg"
                     upload_path = os.path.join(item_dir, base_filename)
+                    target_folder_id = REELS_FOLDER_ID if slide["is_video"] else PARENT_FOLDER_ID
+
+                    # Pre-Upload Drive Duplicate Check BEFORE downloading media
+                    check_q = f"'{target_folder_id}' in parents and name = '{base_filename}' and trashed = false"
+                    existing_drive_files = robust_api_call(
+                        drive_service.files().list(q=check_q, spaces='drive', fields='files(id)').execute
+                    ).get('files', [])
+
+                    if existing_drive_files:
+                        print(f"File {base_filename} already exists in Drive. Skipping duplicate download & upload.")
+                        continue
 
                     if slide["is_video"]:
                         temp_mp4 = os.path.join(item_dir, f"temp{slide['suffix']}.mp4")
@@ -356,28 +379,20 @@ def main():
 
                         if not frame_saved or not os.path.exists(upload_path) or os.path.getsize(upload_path) == 0:
                             raise IOError(f"Failed to extract valid midpoint video frame for {shortcode}")
-
-                        target_folder_id = REELS_FOLDER_ID
-                        scraped_reels += 1
                     else:
                         download_url_to_file(slide["url"], upload_path)
-                        target_folder_id = PARENT_FOLDER_ID
-                        scraped_posts += 1
 
-                    # Pre-Upload Drive Duplicate Check
-                    check_q = f"'{target_folder_id}' in parents and name = '{base_filename}' and trashed = false"
-                    existing_drive_files = robust_api_call(
-                        drive_service.files().list(q=check_q, spaces='drive', fields='files(id)').execute
-                    ).get('files', [])
+                    file_metadata = {'name': base_filename, 'parents': [target_folder_id]}
+                    media_body = MediaFileUpload(upload_path, mimetype='image/jpeg', resumable=True)
+                    robust_api_call(
+                        drive_service.files().create(body=file_metadata, media_body=media_body, fields='id').execute
+                    )
 
-                    if existing_drive_files:
-                        print(f"File {base_filename} already exists in Drive. Skipping duplicate upload.")
+                    # Only increment counters after a brand-new file is uploaded to Drive
+                    if slide["is_video"]:
+                        scraped_reels += 1
                     else:
-                        file_metadata = {'name': base_filename, 'parents': [target_folder_id]}
-                        media_body = MediaFileUpload(upload_path, mimetype='image/jpeg', resumable=True)
-                        robust_api_call(
-                            drive_service.files().create(body=file_metadata, media_body=media_body, fields='id').execute
-                        )
+                        scraped_posts += 1
 
                 # Checkpoint shortcode immediately after all slides succeed
                 processed_shortcodes.add(shortcode)
@@ -393,7 +408,7 @@ def main():
                     time.sleep(jitter)
 
             except LoginRequired:
-                raise  # Escalate immediately if session died mid-run
+                raise
             except Exception as item_err:
                 skipped_items += 1
                 print(f"Skipping {shortcode} due to error (will retry next run): {item_err}")
@@ -436,8 +451,8 @@ def main():
         total_dupes_removed = dupes_memes + dupes_reels
 
         # --- 7. Final Capacity Calculation & Unconditional DM ---
-        current_posts = get_folder_file_count(PARENT_FOLDER_ID)
-        current_reels = get_folder_file_count(REELS_FOLDER_ID)
+        current_posts = len(list_folder_filenames(PARENT_FOLDER_ID))
+        current_reels = len(list_folder_filenames(REELS_FOLDER_ID))
         total_drive_files = current_posts + current_reels
 
         success_msg = (
@@ -487,7 +502,6 @@ def main():
                 f"Future cron runs will pause automatically to protect your account until `SESSION_ID` is updated."
             )
         else:
-            # Non-auth failure: attempt SOS DM to group chat if session is still alive
             try:
                 if 'cl' in locals():
                     error_msg = f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n❌ Scraping pipeline failed!\nReason: {err_text[:120]}"
