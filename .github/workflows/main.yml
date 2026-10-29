@@ -2,7 +2,7 @@ name: Instagram Scraper Pipeline
 
 on:
   schedule:
-    - cron: '0 */4 * * *'
+    - cron: '0 */8 * * *'
   workflow_dispatch:
 
 # Physically blocks overlapping runs to prevent duplicate files and DB conflicts
