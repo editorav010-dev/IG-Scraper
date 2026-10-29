@@ -1,6 +1,6 @@
 {
   "circuit_open": true,
-  "session_hash": "bec2801f3d5dce73",
+  "session_hash": "eeb0285e098083ac",
   "consecutive_failures": 1,
   "last_run_status": "FAILED",
   "last_error": "login_required",
