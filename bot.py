@@ -455,7 +455,7 @@ def main():
         current_reels = len(list_folder_filenames(REELS_FOLDER_ID))
         total_drive_files = current_posts + current_reels
 
-        # Removed raw https:// prefix so Meta does not trigger the link-spam filter
+        # Plaintext format without raw https:// URL to avoid Meta's link-spam rejection
         success_msg = (
             f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
             f"✅ Session Completed!\n\n"
@@ -473,6 +473,9 @@ def main():
             print("Status DM sent successfully.")
         except Exception as dm_err:
             print(f"Warning: Could not deliver completion DM ({dm_err}). Continuing since uploads succeeded.")
+
+        # Record healthy state
+        state.update({
             "circuit_open": False,
             "session_hash": SESSION_HASH,
             "consecutive_failures": 0,
