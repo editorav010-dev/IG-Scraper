@@ -31,20 +31,42 @@ jobs:
         run: |
           pip install instagrapi requests opencv-python-headless google-api-python-client google-auth
 
-      - name: Connect to Phone Tunnel
+      - name: Connect to Tailscale Mesh
         uses: tailscale/github-action@v3
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:scraper
-          args: --exit-node=${{ secrets.TAILSCALE_IP }} --accept-dns=false
 
-      - name: Fail-Closed Residential IP Gate
+      - name: High-Availability Exit Node Gate (Router -> Phone Failover)
         run: |
+          ROUTER_IP="${{ secrets.ROUTER_TAILSCALE_IP }}"
+          PHONE_IP="${{ secrets.PHONE_TAILSCALE_IP }}"
+          SELECTED_NODE=""
+
+          echo "Evaluating primary node (OpenWrt Router: $ROUTER_IP)..."
+          if [ -n "$ROUTER_IP" ] && tailscale ping -c 2 -timeout 3s "$ROUTER_IP" > /dev/null 2>&1; then
+            echo "✅ Primary node (OpenWrt) is ONLINE."
+            SELECTED_NODE="$ROUTER_IP"
+          else
+            echo "⚠️ Primary node unreachable. Testing fallback node (Poco Phone: $PHONE_IP)..."
+            if [ -n "$PHONE_IP" ] && tailscale ping -c 2 -timeout 3s "$PHONE_IP" > /dev/null 2>&1; then
+              echo "✅ Fallback node (Poco Phone) is ONLINE."
+              SELECTED_NODE="$PHONE_IP"
+            else
+              echo "::error::Both exit nodes (Router and Phone) are OFFLINE. Halting pipeline to protect account."
+              exit 1
+            fi
+          fi
+
+          echo "Switching runner traffic through exit node: $SELECTED_NODE"
+          sudo tailscale set --exit-node="$SELECTED_NODE" --accept-dns=false
+
+          # Verify public residential IP
           PUBLIC_IP=$(curl -s --max-time 15 https://api.ipify.org || echo "")
-          echo "Public IP being sent to Meta: $PUBLIC_IP"
+          echo "Verified Public Residential IP: $PUBLIC_IP"
           if [ -z "$PUBLIC_IP" ]; then
-            echo "::error::Tailscale exit node failed to return a valid public IP. Aborting to protect account."
+            echo "::error::Exit node active but failed to route public web traffic. Aborting."
             exit 1
           fi
 
