@@ -455,6 +455,7 @@ def main():
         current_reels = len(list_folder_filenames(REELS_FOLDER_ID))
         total_drive_files = current_posts + current_reels
 
+        # Removed raw https:// prefix so Meta does not trigger the link-spam filter
         success_msg = (
             f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
             f"✅ Session Completed!\n\n"
@@ -463,12 +464,15 @@ def main():
             f"🗑️ Dupes Resolved: {total_dupes_removed}\n\n"
             f"📊 Current Drive Capacity:\n"
             f"({current_reels} reels frames + {current_posts} posts = {total_drive_files} total currently in the drive)\n\n"
-            f"🔗 Access Folder: https://drive.google.com/drive/folders/{PARENT_FOLDER_ID}"
+            f"📁 Drive Folder: IG_SCRAPPED_MEMES"
         )
-        robust_api_call(cl.direct_send, success_msg, thread_ids=[THREAD_ID])
-
-        # Record healthy state
-        state.update({
+        
+        # Safe DM Dispatch: never fail an otherwise successful pipeline run if Instagram restricts DMs
+        try:
+            robust_api_call(cl.direct_send, success_msg, thread_ids=[THREAD_ID])
+            print("Status DM sent successfully.")
+        except Exception as dm_err:
+            print(f"Warning: Could not deliver completion DM ({dm_err}). Continuing since uploads succeeded.")
             "circuit_open": False,
             "session_hash": SESSION_HASH,
             "consecutive_failures": 0,
