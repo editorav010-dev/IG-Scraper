@@ -450,7 +450,7 @@ def main():
         dupes_reels = cleanup_drive_folder_duplicates(REELS_FOLDER_ID, "Reels Frames Folder")
         total_dupes_removed = dupes_memes + dupes_reels
 
-# --- 7. Final Capacity Calculation & Unconditional DM ---
+        # --- 7. Final Capacity Calculation & Unconditional DM ---
         current_posts = len(list_folder_filenames(PARENT_FOLDER_ID))
         current_reels = len(list_folder_filenames(REELS_FOLDER_ID))
         total_drive_files = current_posts + current_reels
@@ -495,3 +495,43 @@ def main():
             f"```\n{success_msg}\n```"
         )
         print("Pipeline execution safely completed.")
+
+    except Exception as critical_error:
+        err_text = str(critical_error)
+        print(f"\nCRITICAL PIPELINE FAILURE: {err_text}\n")
+
+        is_auth_error = isinstance(critical_error, (ClientForbiddenError, LoginRequired, RefreshError)) or (
+            "login_required" in err_text.lower() or "user_has_logged_out" in err_text.lower()
+        )
+
+        state["session_hash"] = SESSION_HASH
+        state["consecutive_failures"] = state.get("consecutive_failures", 0) + 1
+        state["last_run_status"] = "FAILED"
+        state["last_error"] = err_text[:200]
+
+        if is_auth_error or state["consecutive_failures"] >= 3:
+            state["circuit_open"] = True
+            print("🛑 Authentication failure or repeated crash detected. Tripping Circuit Breaker (CIRCUIT_OPEN = True).")
+            write_github_summary(
+                f"### ❌ Run #{RUN_NUMBER} Failed — Circuit Breaker Tripped\n"
+                f"**Reason:** `{err_text[:200]}`\n\n"
+                f"Future cron runs will pause automatically to protect your account until `SESSION_ID` is updated."
+            )
+        else:
+            try:
+                if 'cl' in locals():
+                    error_msg = f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n❌ Scraping pipeline failed!\nReason: {err_text[:120]}"
+                    cl.direct_send(error_msg, thread_ids=[THREAD_ID])
+            except Exception as sos_err:
+                print(f"Could not send SOS DM: {sos_err}")
+
+        save_json_atomic(STATE_FILE, state)
+        raise critical_error
+
+    finally:
+        if os.path.exists("downloads"):
+            shutil.rmtree("downloads", ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
