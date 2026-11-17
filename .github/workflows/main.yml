@@ -41,8 +41,8 @@ jobs:
 
       - name: Route Traffic Through Residential Exit Node
         run: |
-          ROUTER_IP="${{ secrets.ROUTER_IP }}"
-          PHONE_IP="${{ secrets.PHONE_IP }}"
+          ROUTER_IP="100.74.173.3"
+          PHONE_IP="100.111.28.18"
           PUBLIC_IP=""
 
           # 1. Try Primary Node (OpenWrt Router)
