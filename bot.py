@@ -5,6 +5,7 @@ import re
 import time
 import random
 import shutil
+import base64
 import hashlib
 import urllib.parse
 from datetime import datetime, timezone
@@ -12,14 +13,12 @@ import cv2
 import requests
 from instagrapi import Client
 from instagrapi.exceptions import ClientError, ClientForbiddenError, LoginRequired
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
-from google.auth.exceptions import RefreshError
 
 # --- Configuration & Constants ---
 RAW_SESSION_INPUT = os.environ['SESSION_ID'].strip()
 THREAD_ID = int(os.environ['THREAD_ID'])
+APPS_SCRIPT_URL = os.environ['APPS_SCRIPT_URL'].strip()
+APPS_SCRIPT_SECRET = os.environ.get('APPS_SCRIPT_SECRET', 'IG_MEME_BRIDGE_2026_SECURE_KEY').strip()
 RUN_NUMBER = os.environ.get('GITHUB_RUN_NUMBER', 'Manual')
 
 DB_FILE = "processed_shortcodes.json"
@@ -28,6 +27,11 @@ DEVICE_FILE = "device_profile.json"
 MAX_PAGES = 20  # Up to 400 messages (20 pages x 20 messages)
 
 SESSION_HASH = hashlib.sha256(RAW_SESSION_INPUT.encode('utf-8')).hexdigest()[:16]
+
+
+class DriveBridgeError(Exception):
+    """Raised when the Google Apps Script Drive Bridge returns an error."""
+    pass
 
 
 # --- Helper: Atomic JSON Save & Load ---
@@ -67,7 +71,7 @@ def robust_api_call(func, *args, retries=3, backoff_factor=2, **kwargs):
             return func(*args, **kwargs)
         except Exception as e:
             err_str = str(e).lower()
-            if isinstance(e, (ClientForbiddenError, LoginRequired, RefreshError)) or "login_required" in err_str or "user_has_logged_out" in err_str:
+            if isinstance(e, (ClientForbiddenError, LoginRequired)) or "login_required" in err_str or "user_has_logged_out" in err_str:
                 raise LoginRequired("login_required") from e
             if attempt == retries - 1:
                 print(f"Action failed after {retries} attempts. Final error: {e}")
@@ -75,6 +79,37 @@ def robust_api_call(func, *args, retries=3, backoff_factor=2, **kwargs):
             sleep_time = (backoff_factor ** attempt) + random.uniform(1.5, 3.5)
             print(f"Transient error ({e}). Retrying in {sleep_time:.1f}s...")
             time.sleep(sleep_time)
+
+
+# --- Google Apps Script Drive Bridge Client ---
+def call_drive_bridge(action, payload=None):
+    """Communicates with the permanent Google Apps Script Drive Bridge."""
+    body = {
+        "secret": APPS_SCRIPT_SECRET,
+        "action": action
+    }
+    if payload:
+        body.update(payload)
+
+    def _post():
+        resp = requests.post(
+            APPS_SCRIPT_URL,
+            json=body,
+            headers={"Content-Type": "application/json"},
+            allow_redirects=True,
+            timeout=120
+        )
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+        except Exception as parse_err:
+            raise DriveBridgeError(f"Non-JSON response from Apps Script: {resp.text[:200]}") from parse_err
+
+        if data.get("status") != "ok":
+            raise DriveBridgeError(f"Apps Script error ({action}): {data.get('message', 'Unknown error')}")
+        return data
+
+    return robust_api_call(_post)
 
 
 # --- Media Extraction Helpers ---
@@ -181,50 +216,13 @@ def main():
             save_json_atomic(STATE_FILE, state)
 
     try:
-        # --- 1. Google Drive Initialization ---
-        print("Authenticating with Google Drive...")
-        creds = Credentials(
-            token=None,
-            refresh_token=os.environ['GDRIVE_REFRESH_TOKEN'],
-            token_uri="https://oauth2.googleapis.com/token",
-            client_id=os.environ['GDRIVE_CLIENT_ID'],
-            client_secret=os.environ['GDRIVE_CLIENT_SECRET'],
-            scopes=['https://www.googleapis.com/auth/drive.file']
-        )
-        drive_service = build('drive', 'v3', credentials=creds)
-
-        def get_or_create_folder(folder_name, parent_id=None):
-            query = f"mimeType = 'application/vnd.google-apps.folder' and name = '{folder_name}' and trashed = false"
-            if parent_id:
-                query += f" and '{parent_id}' in parents"
-            results = robust_api_call(drive_service.files().list(q=query, spaces='drive', fields='files(id, name)').execute)
-            files = results.get('files', [])
-            if files:
-                return files[0]['id']
-            file_metadata = {'name': folder_name, 'mimeType': 'application/vnd.google-apps.folder'}
-            if parent_id:
-                file_metadata['parents'] = [parent_id]
-            folder = robust_api_call(drive_service.files().create(body=file_metadata, fields='id').execute)
-            return folder['id']
-
-        PARENT_FOLDER_ID = get_or_create_folder("IG_SCRAPPED_MEMES")
-        REELS_FOLDER_ID = get_or_create_folder("Reels_Frames", PARENT_FOLDER_ID)
-
-        def list_folder_filenames(folder_id):
-            query = f"'{folder_id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
-            page_token = None
-            names = []
-            while True:
-                response = robust_api_call(drive_service.files().list(
-                    q=query, spaces='drive', fields='nextPageToken, files(name)',
-                    pageSize=1000, pageToken=page_token
-                ).execute)
-                for f in response.get('files', []):
-                    names.append(f.get('name', ''))
-                page_token = response.get('nextPageToken', None)
-                if not page_token:
-                    break
-            return names
+        # --- 1. Google Drive Bridge Initialization & Listing ---
+        print("Connecting to Google Drive via Apps Script Bridge...")
+        init_data = call_drive_bridge("init_and_list")
+        PARENT_FOLDER_ID = init_data["parent_id"]
+        existing_parent_files = set(init_data.get("parent_files", []))
+        existing_reels_files = set(init_data.get("reels_files", []))
+        print(f"Drive connected! Found {len(existing_parent_files)} posts and {len(existing_reels_files)} reel frames.")
 
         # --- 2. Load & Self-Heal Shortcode Database from Google Drive ---
         processed_shortcodes = set(load_json_safe(DB_FILE, []))
@@ -234,9 +232,9 @@ def main():
 
         print("Reconciling database with existing Google Drive files...")
         shortcode_prefix_regex = re.compile(r"^([A-Za-z0-9_-]+)_\d{4}-\d{2}-\d{2}_")
-        drive_filenames = list_folder_filenames(PARENT_FOLDER_ID) + list_folder_filenames(REELS_FOLDER_ID)
+        all_drive_filenames = list(existing_parent_files) + list(existing_reels_files)
         recovered_from_drive = 0
-        for fname in drive_filenames:
+        for fname in all_drive_filenames:
             match = shortcode_prefix_regex.match(fname)
             if match:
                 code = match.group(1)
@@ -348,15 +346,11 @@ def main():
                 for slide in slides:
                     base_filename = f"{shortcode}_{ts_str}{slide['suffix']}.jpg"
                     upload_path = os.path.join(item_dir, base_filename)
-                    target_folder_id = REELS_FOLDER_ID if slide["is_video"] else PARENT_FOLDER_ID
+                    target_set = existing_reels_files if slide["is_video"] else existing_parent_files
+                    target_label = "reels" if slide["is_video"] else "posts"
 
                     # Pre-Upload Drive Duplicate Check BEFORE downloading media
-                    check_q = f"'{target_folder_id}' in parents and name = '{base_filename}' and trashed = false"
-                    existing_drive_files = robust_api_call(
-                        drive_service.files().list(q=check_q, spaces='drive', fields='files(id)').execute
-                    ).get('files', [])
-
-                    if existing_drive_files:
+                    if base_filename in target_set:
                         print(f"File {base_filename} already exists in Drive. Skipping duplicate download & upload.")
                         continue
 
@@ -382,17 +376,24 @@ def main():
                     else:
                         download_url_to_file(slide["url"], upload_path)
 
-                    file_metadata = {'name': base_filename, 'parents': [target_folder_id]}
-                    media_body = MediaFileUpload(upload_path, mimetype='image/jpeg', resumable=True)
-                    robust_api_call(
-                        drive_service.files().create(body=file_metadata, media_body=media_body, fields='id').execute
-                    )
+                    # Encode image and send to Google Apps Script Bridge
+                    with open(upload_path, "rb") as img_f:
+                        b64_content = base64.b64encode(img_f.read()).decode("utf-8")
 
-                    # Only increment counters after a brand-new file is uploaded to Drive
-                    if slide["is_video"]:
-                        scraped_reels += 1
-                    else:
-                        scraped_posts += 1
+                    upload_res = call_drive_bridge("upload", {
+                        "target": target_label,
+                        "filename": base_filename,
+                        "mime_type": "image/jpeg",
+                        "base64_data": b64_content
+                    })
+
+                    target_set.add(base_filename)
+
+                    if upload_res.get("result") == "uploaded":
+                        if slide["is_video"]:
+                            scraped_reels += 1
+                        else:
+                            scraped_posts += 1
 
                 # Checkpoint shortcode immediately after all slides succeed
                 processed_shortcodes.add(shortcode)
@@ -416,46 +417,16 @@ def main():
             finally:
                 shutil.rmtree(item_dir, ignore_errors=True)
 
-        # --- 6. End-of-Run Drive Deduplication Sweep ---
-        def cleanup_drive_folder_duplicates(folder_id, folder_label="Folder"):
-            print(f"Scanning {folder_label} for duplicate files...")
-            query = f"'{folder_id}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false"
-            page_token = None
-            grouped_files = {}
-
-            while True:
-                response = robust_api_call(drive_service.files().list(
-                    q=query, spaces='drive', fields='nextPageToken, files(id, name, createdTime)',
-                    pageSize=1000, pageToken=page_token
-                ).execute)
-
-                for item in response.get('files', []):
-                    grouped_files.setdefault(item['name'], []).append(item)
-
-                page_token = response.get('nextPageToken', None)
-                if not page_token:
-                    break
-
-            removed_count = 0
-            for fname, file_list in grouped_files.items():
-                if len(file_list) > 1:
-                    file_list.sort(key=lambda x: x.get('createdTime', ''))
-                    for duplicate in file_list[1:]:
-                        robust_api_call(drive_service.files().delete(fileId=duplicate['id']).execute)
-                        removed_count += 1
-            print(f"Deduplication complete for {folder_label}: Removed {removed_count} duplicates.")
-            return removed_count
-
-        dupes_memes = cleanup_drive_folder_duplicates(PARENT_FOLDER_ID, "Memes Folder")
-        dupes_reels = cleanup_drive_folder_duplicates(REELS_FOLDER_ID, "Reels Frames Folder")
-        total_dupes_removed = dupes_memes + dupes_reels
-
-        # --- 7. Final Capacity Calculation & Unconditional DM ---
-        current_posts = len(list_folder_filenames(PARENT_FOLDER_ID))
-        current_reels = len(list_folder_filenames(REELS_FOLDER_ID))
+        # --- 6. End-of-Run Drive Deduplication Sweep & Capacity Count ---
+        print("Running server-side Drive deduplication and capacity count...")
+        summary_data = call_drive_bridge("dedupe_and_count")
+        total_dupes_removed = summary_data.get("dupes_removed", 0)
+        current_posts = summary_data.get("current_posts", len(existing_parent_files))
+        current_reels = summary_data.get("current_reels", len(existing_reels_files))
+        PARENT_FOLDER_ID = summary_data.get("parent_id", PARENT_FOLDER_ID)
         total_drive_files = current_posts + current_reels
 
-        # Formatted without https:// to bypass Meta's 403 broadcast/link gate
+        # --- 7. Final Capacity Calculation & Unconditional DM ---
         drive_link = f"drive.google.com/drive/folders/{PARENT_FOLDER_ID}"
 
         success_msg = (
@@ -468,7 +439,7 @@ def main():
             f"({current_reels} reels frames + {current_posts} posts = {total_drive_files} total currently in the drive)\n\n"
             f"🔗 Drive: {drive_link}"
         )
-        
+
         # Safe DM Dispatch: never fail the pipeline if Instagram restricts DM delivery
         try:
             robust_api_call(cl.direct_send, success_msg, thread_ids=[THREAD_ID])
@@ -486,7 +457,7 @@ def main():
             "last_error": None
         })
         save_json_atomic(STATE_FILE, state)
-        
+
         write_github_summary(
             f"### ✅ Run #{RUN_NUMBER} Succeeded\n"
             f"- **New Reels:** {scraped_reels}\n"
@@ -500,7 +471,8 @@ def main():
         err_text = str(critical_error)
         print(f"\nCRITICAL PIPELINE FAILURE: {err_text}\n")
 
-        is_auth_error = isinstance(critical_error, (ClientForbiddenError, LoginRequired, RefreshError)) or (
+        # Only trip circuit breaker immediately if Instagram itself rejected the session
+        is_ig_auth_error = isinstance(critical_error, (ClientForbiddenError, LoginRequired)) or (
             "login_required" in err_text.lower() or "user_has_logged_out" in err_text.lower()
         )
 
@@ -509,7 +481,7 @@ def main():
         state["last_run_status"] = "FAILED"
         state["last_error"] = err_text[:200]
 
-        if is_auth_error or state["consecutive_failures"] >= 3:
+        if is_ig_auth_error or state["consecutive_failures"] >= 3:
             state["circuit_open"] = True
             print("🛑 Authentication failure or repeated crash detected. Tripping Circuit Breaker (CIRCUIT_OPEN = True).")
             write_github_summary(
