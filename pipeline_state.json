@@ -2,5 +2,7 @@
   "circuit_open": false,
   "consecutive_failures": 0,
   "last_run_status": "SUCCESS",
-  "last_error": null
+  "last_error": null,
+  "session_hash": "69c58ce2349f1397",
+  "last_success_utc": "2026-11-17T19:24:16.383129+00:00"
 }
