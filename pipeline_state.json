@@ -1,5 +1,5 @@
 {
-  "circuit_open": true,
+  "circuit_open": false,
   "consecutive_failures": 1,
   "last_run_status": "FAILED",
   "last_error": "login_required",
