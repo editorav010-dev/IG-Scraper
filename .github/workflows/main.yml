@@ -2,46 +2,47 @@ name: Instagram Scraper Pipeline
 
 on:
   schedule:
-    - cron: '0 */8 * * *'
+    # Runs automatically every 6 hours (adjust cron expression as needed)
+    - cron: '0 */6 * * *'
   workflow_dispatch:
 
-# Physically blocks overlapping runs to prevent duplicate files and DB conflicts
-concurrency:
-  group: "scraper-bot"
-  cancel-in-progress: false
+permissions:
+  contents: write
 
 jobs:
   scrape-and-upload:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: |
-          pip install instagrapi requests opencv-python-headless google-api-python-client google-auth
+          pip install instagrapi requests opencv-python-headless
 
-      - name: Connect to Tailscale Mesh
+      - name: Connect to Tailscale
         uses: tailscale/github-action@v3
         with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_ID }}
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:scraper
+          version: 1.82.0
+          timeout: 2m
+          retry: 5
+          use-cache: false
 
-      - name: High-Availability Residential Exit Node (Router -> Phone Failover)
+      - name: Route Traffic Through Residential Exit Node
         run: |
-          ROUTER_IP="${{ secrets.ROUTER_TAILSCALE_IP }}"
-          PHONE_IP="${{ secrets.PHONE_TAILSCALE_IP }}"
+          ROUTER_IP="${{ secrets.ROUTER_IP }}"
+          PHONE_IP="${{ secrets.PHONE_IP }}"
           PUBLIC_IP=""
 
           # 1. Try Primary Node (OpenWrt Router)
@@ -69,16 +70,15 @@ jobs:
             exit 1
           fi
 
-      - name: Run Automation Script
+      - name: Run Instagram Scraper
         env:
           SESSION_ID: ${{ secrets.SESSION_ID }}
           THREAD_ID: ${{ secrets.THREAD_ID }}
-          GDRIVE_CLIENT_ID: ${{ secrets.CLIENT_ID }}
-          GDRIVE_CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
-          GDRIVE_REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_SECRET: ${{ secrets.APPS_SCRIPT_SECRET }}
         run: python -u bot.py
 
-      - name: Sync Remote Changes
+      - name: Commit and Push State & Database
         if: always()
         run: |
           git config --global user.name 'github-actions[bot]'
