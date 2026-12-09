@@ -1,8 +1,8 @@
 {
-  "circuit_open": false,
-  "consecutive_failures": 1,
+  "circuit_open": true,
+  "consecutive_failures": 2,
   "last_run_status": "FAILED",
-  "last_error": "challenge_required",
+  "last_error": "login_required",
   "session_hash": "8b3f2428ff140b8b",
   "last_success_utc": "2026-12-08T18:33:59.182833+00:00"
 }
