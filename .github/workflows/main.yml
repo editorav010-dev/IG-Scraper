@@ -2,9 +2,14 @@ name: Instagram Scraper Pipeline
 
 on:
   schedule:
-    # Runs automatically every 6 hours (adjust cron expression as needed)
+    # Runs every 6 hours + randomized 0-15 min startup jitter inside job
     - cron: '0 */6 * * *'
   workflow_dispatch:
+
+# Prevent overlapping manual + scheduled runs from authenticating simultaneously
+concurrency:
+  group: ig-scraper-pipeline
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -12,6 +17,7 @@ permissions:
 jobs:
   scrape-and-upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -19,16 +25,60 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Pre-Flight State Check (Skip Tailscale if Circuit Open / Cooldown Active)
+        id: preflight
+        env:
+          SESSION_ID: ${{ secrets.SESSION_ID }}
+        run: |
+          python3 - << 'EOF'
+          import hashlib, json, os
+          from datetime import datetime, timezone
+
+          sid = os.environ.get("SESSION_ID", "").strip()
+          cur_hash = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:16]
+          state = {}
+          if os.path.exists("pipeline_state.json"):
+              with open("pipeline_state.json", "r", encoding="utf-8") as f:
+                  state = json.load(f)
+
+          skip = "false"
+          if state.get("circuit_open") and state.get("session_hash") == cur_hash and state.get("alert_sent_for_incident"):
+              print("Circuit breaker is OPEN and alert was already sent. Skipping runner setup cleanly.")
+              skip = "true"
+          elif state.get("cooldown_until_utc") and state.get("session_hash") == cur_hash:
+              try:
+                  cd = datetime.fromisoformat(state["cooldown_until_utc"])
+                  if datetime.now(timezone.utc) < cd:
+                      print(f"Cooldown active until {state['cooldown_until_utc']}. Skipping runner setup cleanly.")
+                      skip = "true"
+              except ValueError:
+                  pass
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"skip={skip}\n")
+          EOF
+
+      - name: Randomized Startup Jitter (Scheduled Runs Only)
+        if: steps.preflight.outputs.skip != 'true' && github.event_name == 'schedule'
+        run: |
+          DELAY=$((RANDOM % 900))
+          echo "Applying humanizing startup jitter: sleeping ${DELAY}s..."
+          sleep "$DELAY"
+
       - name: Set up Python
+        if: steps.preflight.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
 
-      - name: Install dependencies
+      - name: Install pinned dependencies
+        if: steps.preflight.outputs.skip != 'true'
         run: |
-          pip install instagrapi requests opencv-python-headless
+          pip install instagrapi==3.2.26 curl_cffi==0.17.1 requests==2.34.2 opencv-python-headless==5.1.0.95
 
       - name: Connect to Tailscale
+        if: steps.preflight.outputs.skip != 'true'
         uses: tailscale/github-action@v3
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -40,6 +90,7 @@ jobs:
           use-cache: false
 
       - name: Route Traffic Through Residential Exit Node
+        if: steps.preflight.outputs.skip != 'true'
         run: |
           ROUTER_IP="100.74.173.3"
           PHONE_IP="100.111.28.18"
@@ -71,6 +122,7 @@ jobs:
           fi
 
       - name: Run Instagram Scraper
+        if: steps.preflight.outputs.skip != 'true'
         env:
           SESSION_ID: ${{ secrets.SESSION_ID }}
           THREAD_ID: ${{ secrets.THREAD_ID }}
@@ -79,7 +131,7 @@ jobs:
         run: python -u bot.py
 
       - name: Commit and Push State & Database
-        if: always()
+        if: always() && steps.preflight.outputs.skip != 'true'
         run: |
           git config --global user.name 'github-actions[bot]'
           git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
