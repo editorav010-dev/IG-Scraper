@@ -8,7 +8,7 @@ import shutil
 import base64
 import hashlib
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import cv2
 import requests
 from instagrapi import Client
@@ -18,15 +18,62 @@ from instagrapi.exceptions import ClientError, ClientForbiddenError, LoginRequir
 RAW_SESSION_INPUT = os.environ['SESSION_ID'].strip()
 THREAD_ID = int(os.environ['THREAD_ID'])
 APPS_SCRIPT_URL = os.environ['APPS_SCRIPT_URL'].strip()
-APPS_SCRIPT_SECRET = os.environ.get('APPS_SCRIPT_SECRET', 'IG_MEME_BRIDGE_2026_SECURE_KEY').strip()
+APPS_SCRIPT_SECRET = os.environ['APPS_SCRIPT_SECRET'].strip()
 RUN_NUMBER = os.environ.get('GITHUB_RUN_NUMBER', 'Manual')
+RUN_URL = (
+    f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
+    f"{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+)
 
 DB_FILE = "processed_shortcodes.json"
 STATE_FILE = "pipeline_state.json"
 DEVICE_FILE = "device_profile.json"
 MAX_PAGES = 20  # Up to 400 messages (20 pages x 20 messages)
+DEFAULT_COOLDOWN_HOURS = 12
 
 SESSION_HASH = hashlib.sha256(RAW_SESSION_INPUT.encode('utf-8')).hexdigest()[:16]
+
+AUTH_KEYWORDS = (
+    "login_required",
+    "user_has_logged_out",
+    "challenge_required",
+    "checkpoint_required",
+    "consent_required",
+    "account_suspended",
+    "invalid_user",
+    "bad_password",
+    "two_factor_required",
+)
+
+RATE_LIMIT_KEYWORDS = (
+    "please wait a few minutes",
+    "feedback_required",
+    "rate_limit",
+    "too many requests",
+    "429",
+    "throttled",
+)
+
+
+class AuthHardStopError(Exception):
+    """Permanent/human-action-required Instagram auth or checkpoint error."""
+    def __init__(self, reason_code, raw_message):
+        self.reason_code = reason_code
+        self.raw_message = raw_message
+        super().__init__(f"{reason_code}: {raw_message}")
+
+
+class RateLimitCooldownError(Exception):
+    """Temporary Instagram throttle; safe to auto-recover after cooldown."""
+    def __init__(self, raw_message, cooldown_hours=DEFAULT_COOLDOWN_HOURS):
+        self.raw_message = raw_message
+        self.cooldown_hours = cooldown_hours
+        super().__init__(raw_message)
+
+
+class ItemAccessError(Exception):
+    """Single media item is private, deleted, or returned 403. Never trips breaker."""
+    pass
 
 
 class DriveBridgeError(Exception):
@@ -64,26 +111,68 @@ def write_github_summary(markdown_text):
             pass
 
 
-# --- Resiliency: Exponential Backoff Wrapper ---
-def robust_api_call(func, *args, retries=3, backoff_factor=2, **kwargs):
+# --- Scope-Aware Error Classification & Backoff ---
+def classify_exception(exc, scope="ig_core"):
+    err_str = str(exc)
+    err_low = err_str.lower()
+    cls_name = type(exc).__name__.lower()
+
+    if scope == "drive":
+        return ("TRANSIENT", exc if isinstance(exc, DriveBridgeError) else DriveBridgeError(err_str))
+
+    if scope == "download":
+        return ("TRANSIENT", exc)
+
+    if (
+        isinstance(exc, LoginRequired)
+        or any(k in err_low for k in AUTH_KEYWORDS)
+        or any(k in cls_name for k in ("loginrequired", "challengerequired", "accountsuspended", "reloginattemptexceeded"))
+    ):
+        if "challenge" in err_low or "checkpoint" in err_low or "challenge" in cls_name:
+            code = "challenge_required"
+        elif "suspended" in err_low or "suspended" in cls_name:
+            code = "account_suspended"
+        elif "logged_out" in err_low:
+            code = "user_has_logged_out"
+        elif "consent" in err_low:
+            code = "consent_required"
+        else:
+            code = "login_required"
+        return ("AUTH_HARD_STOP", AuthHardStopError(code, err_str))
+
+    if (
+        any(k in err_low for k in RATE_LIMIT_KEYWORDS)
+        or "pleasewait" in cls_name
+        or "feedbackrequired" in cls_name
+    ):
+        return ("RATE_LIMIT", RateLimitCooldownError(err_str, cooldown_hours=DEFAULT_COOLDOWN_HOURS))
+
+    if isinstance(exc, ClientForbiddenError) or "403" in err_low:
+        if scope == "ig_item":
+            return ("ITEM_SKIP", ItemAccessError(f"Item restricted/forbidden (403): {err_str}"))
+        return ("AUTH_HARD_STOP", AuthHardStopError("forbidden_403", err_str))
+
+    return ("TRANSIENT", exc)
+
+
+def robust_api_call(func, *args, retries=3, backoff_factor=2, scope="ig_core", **kwargs):
     for attempt in range(retries):
         try:
             return func(*args, **kwargs)
         except Exception as e:
-            err_str = str(e).lower()
-            if isinstance(e, (ClientForbiddenError, LoginRequired)) or "login_required" in err_str or "user_has_logged_out" in err_str:
-                raise LoginRequired("login_required") from e
+            category, mapped = classify_exception(e, scope=scope)
+            if category in ("AUTH_HARD_STOP", "RATE_LIMIT", "ITEM_SKIP"):
+                raise mapped from e
             if attempt == retries - 1:
-                print(f"Action failed after {retries} attempts. Final error: {e}")
-                raise e
+                print(f"Action failed after {retries} attempts ({scope}). Final error: {mapped}")
+                raise mapped from e
             sleep_time = (backoff_factor ** attempt) + random.uniform(1.5, 3.5)
-            print(f"Transient error ({e}). Retrying in {sleep_time:.1f}s...")
+            print(f"Transient error ({scope}): {mapped}. Retrying in {sleep_time:.1f}s...")
             time.sleep(sleep_time)
 
 
-# --- Google Apps Script Drive Bridge Client ---
+# --- Google Apps Script Drive Bridge & Out-of-Band Alert Client ---
 def call_drive_bridge(action, payload=None):
-    """Communicates with the permanent Google Apps Script Drive Bridge."""
     body = {
         "secret": APPS_SCRIPT_SECRET,
         "action": action
@@ -109,12 +198,49 @@ def call_drive_bridge(action, payload=None):
             raise DriveBridgeError(f"Apps Script error ({action}): {data.get('message', 'Unknown error')}")
         return data
 
-    return robust_api_call(_post)
+    return robust_api_call(_post, scope="drive")
+
+
+def send_oob_alert(subject, body_text):
+    try:
+        call_drive_bridge("send_alert", {
+            "subject": subject,
+            "message": body_text
+        })
+        print("Out-of-band alert dispatched via Apps Script Bridge.")
+        return True
+    except Exception as oob_err:
+        print(f"Warning: Out-of-band alert failed ({oob_err}). Check GitHub Actions Summary.")
+        return False
+
+
+def dispatch_notification(event_type, message_text, state, cl=None, ig_session_healthy=True):
+    is_incident = event_type in ("AUTH_HARD_STOP", "CIRCUIT_TRIPPED", "RATE_LIMIT_COOLDOWN")
+    if is_incident and state.get("alert_sent_for_incident"):
+        print(f"Alert already sent for active incident ({event_type}). Skipping duplicate notification.")
+        return
+
+    dm_sent = False
+    if ig_session_healthy and cl is not None:
+        try:
+            robust_api_call(cl.direct_send, message_text, thread_ids=[THREAD_ID], retries=2, scope="ig_core")
+            dm_sent = True
+            print(f"Group chat DM sent ({event_type}).")
+        except Exception as dm_err:
+            print(f"Warning: Could not deliver GC DM ({dm_err}).")
+
+    needs_oob = is_incident or (event_type == "TRANSIENT_FAILURE" and not dm_sent)
+    oob_sent = False
+    if needs_oob:
+        subject = f"[IG-Scraper] {event_type} — Run #{RUN_NUMBER}"
+        oob_sent = send_oob_alert(subject, f"{message_text}\n\nLogs: {RUN_URL}")
+
+    if is_incident and (dm_sent or oob_sent):
+        state["alert_sent_for_incident"] = True
 
 
 # --- Media Extraction Helpers ---
 def find_media_dicts_in_message(obj, found_dict):
-    """Recursively extracts native media payloads embedded inside DM messages."""
     if isinstance(obj, dict):
         code = obj.get("code")
         if code and isinstance(code, str) and (
@@ -129,7 +255,6 @@ def find_media_dicts_in_message(obj, found_dict):
 
 
 def parse_dm_media_payload(media_dict):
-    """Extracts timestamp and slide URLs from a raw DM media dictionary."""
     taken_at = media_dict.get("taken_at")
     if isinstance(taken_at, (int, float)):
         ts_str = datetime.fromtimestamp(taken_at, tz=timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_UTC")
@@ -162,18 +287,17 @@ def parse_dm_media_payload(media_dict):
 
 
 def fetch_media_via_api(cl, shortcode):
-    """Fallback when a shortcode was shared as a plain text link without embedded media."""
-    media_pk = robust_api_call(cl.media_pk_from_code, shortcode)
-    info = robust_api_call(cl.private_request, f"media/{media_pk}/info/")
+    media_pk = robust_api_call(cl.media_pk_from_code, shortcode, scope="ig_item")
+    info = robust_api_call(cl.private_request, f"media/{media_pk}/info/", scope="ig_item")
     items = info.get("items", [])
     if not items:
-        raise ValueError(f"No media items returned for shortcode {shortcode}")
+        raise ItemAccessError(f"No media items returned for shortcode {shortcode}")
     return parse_dm_media_payload(items[0])
 
 
-def download_url_to_file(url, dest_path):
+def download_url_to_file(url, dest_path, user_agent=None):
     headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13; POCO M2 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        "User-Agent": user_agent or "Instagram 315.0.0.29.109 Android"
     }
     def _do_get():
         with requests.get(url, headers=headers, stream=True, timeout=30) as r:
@@ -184,37 +308,79 @@ def download_url_to_file(url, dest_path):
                         f.write(chunk)
         if not os.path.exists(dest_path) or os.path.getsize(dest_path) == 0:
             raise IOError(f"Downloaded file {dest_path} is empty.")
-    robust_api_call(_do_get)
+    robust_api_call(_do_get, scope="download")
 
 
 def main():
-    # --- 0. Pre-Flight Circuit Breaker Check ---
+    now_utc = datetime.now(timezone.utc)
     state = load_json_safe(STATE_FILE, {
         "circuit_open": False,
         "session_hash": "",
         "consecutive_failures": 0,
+        "cooldown_until_utc": None,
+        "alert_sent_for_incident": False,
         "last_run_status": "UNKNOWN",
-        "last_error": None
+        "last_error": None,
+        "last_error_code": None
     })
 
-    if state.get("circuit_open"):
-        if state.get("session_hash") == SESSION_HASH:
-            msg = (
-                f"🛑 CIRCUIT BREAKER IS OPEN (Run #{RUN_NUMBER})\n"
-                f"The current SESSION_ID failed previously ({state.get('last_error')}).\n"
-                f"Halting immediately before contacting Meta to protect your account and IP.\n"
-                f"Action Required: Update the SESSION_ID secret in GitHub to automatically reset the circuit breaker."
-            )
-            print(msg)
-            write_github_summary(f"### 🛑 Circuit Breaker Active\n{msg}")
-            sys.exit(1)
-        else:
-            print("🔄 New SESSION_ID detected! Automatically resetting Circuit Breaker...")
-            state["circuit_open"] = False
-            state["consecutive_failures"] = 0
-            state["session_hash"] = SESSION_HASH
-            save_json_atomic(STATE_FILE, state)
+    recovered_from_status = None
 
+    # --- 0. Pre-Flight Circuit Breaker & Cooldown Gate ---
+    if state.get("session_hash") and state.get("session_hash") != SESSION_HASH:
+        print("🔄 New SESSION_ID detected! Automatically resetting Circuit Breaker and cooldown...")
+        recovered_from_status = state.get("last_error_code") or state.get("last_run_status")
+        state.update({
+            "circuit_open": False,
+            "consecutive_failures": 0,
+            "cooldown_until_utc": None,
+            "alert_sent_for_incident": False,
+            "session_hash": SESSION_HASH,
+            "last_error": None,
+            "last_error_code": None
+        })
+        save_json_atomic(STATE_FILE, state)
+
+    if state.get("circuit_open"):
+        msg = (
+            f"🛑 CIRCUIT BREAKER IS OPEN (Run #{RUN_NUMBER})\n"
+            f"Reason: {state.get('last_error_code') or 'auth_failure'} — {state.get('last_error')}\n"
+            f"Halting cleanly before contacting Meta to protect your account and IP.\n"
+            f"Action Required: Verify account on home Wi-Fi, export a fresh session_settings.json, and update SESSION_ID."
+        )
+        print(msg)
+        write_github_summary(f"### 🛑 Circuit Breaker Active (No Meta Request Sent)\n{msg}")
+        if not state.get("alert_sent_for_incident"):
+            dispatch_notification("CIRCUIT_TRIPPED", msg, state, cl=None, ig_session_healthy=False)
+            save_json_atomic(STATE_FILE, state)
+        sys.exit(0)
+
+    cooldown_str = state.get("cooldown_until_utc")
+    if cooldown_str:
+        try:
+            cooldown_dt = datetime.fromisoformat(cooldown_str)
+            if now_utc < cooldown_dt:
+                remaining_mins = int((cooldown_dt - now_utc).total_seconds() // 60)
+                msg = (
+                    f"⏳ COOLDOWN ACTIVE (Run #{RUN_NUMBER}): Skipping run safely ({remaining_mins} mins remaining "
+                    f"until {cooldown_str}) to let Instagram rate limits clear."
+                )
+                print(msg)
+                write_github_summary(f"### ⏳ Cooldown Active\n{msg}")
+                sys.exit(0)
+            else:
+                print("🟢 Cooldown expired! Running automatic recovery probe...")
+                recovered_from_status = "RATE_LIMIT_COOLDOWN"
+                state["cooldown_until_utc"] = None
+                state["alert_sent_for_incident"] = False
+                save_json_atomic(STATE_FILE, state)
+        except ValueError:
+            state["cooldown_until_utc"] = None
+
+    if state.get("consecutive_failures", 0) > 0 and not recovered_from_status:
+        recovered_from_status = f"TRANSIENT_FAILURES ({state.get('consecutive_failures')})"
+
+    cl = None
     try:
         # --- 1. Google Drive Bridge Initialization & Listing ---
         print("Connecting to Google Drive via Apps Script Bridge...")
@@ -249,28 +415,34 @@ def main():
         # --- 3. Persistent Instagram Mobile Client Initialization ---
         print("Initializing Instagram Client with persistent hardware profile...")
         cl = Client()
-        cl.set_locale("en_IN")
-        cl.set_country("IN")
-        cl.set_timezone_offset(19800)
+        active_user_agent = None
 
         if RAW_SESSION_INPUT.startswith("{"):
             settings_data = json.loads(RAW_SESSION_INPUT)
             cl.set_settings(settings_data)
+            cl.set_locale("en_IN")
+            cl.set_country("IN")
+            cl.set_timezone_offset(19800)
+            active_user_agent = settings_data.get("user_agent")
         else:
             clean_sid = urllib.parse.unquote(RAW_SESSION_INPUT)
             saved_device = load_json_safe(DEVICE_FILE, None)
             if saved_device:
                 cl.set_settings(saved_device)
-            else:
+            cl.set_locale("en_IN")
+            cl.set_country("IN")
+            cl.set_timezone_offset(19800)
+            if not saved_device:
                 save_json_atomic(DEVICE_FILE, cl.get_settings())
 
             cl.login_by_sessionid(clean_sid)
             device_only = cl.get_settings()
+            active_user_agent = device_only.get("user_agent")
             device_only["cookies"] = {}
             device_only["authorization_data"] = {}
             save_json_atomic(DEVICE_FILE, device_only)
 
-        # --- 4. Smart Incremental Extraction (LIFO Boundary + Auth Gate) ---
+        # --- 4. Smart Incremental Extraction (LIFO Boundary) ---
         print(f"Starting smart incremental fetch (MAX_PAGES={MAX_PAGES})...")
         regex_url = re.compile(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)")
         regex_dict = re.compile(r"'code':\s*'([A-Za-z0-9_-]+)'")
@@ -287,7 +459,12 @@ def main():
             if cursor:
                 params["cursor"] = cursor
 
-            response = robust_api_call(cl.private_request, f"direct_v2/threads/{THREAD_ID}/", params=params)
+            response = robust_api_call(
+                cl.private_request,
+                f"direct_v2/threads/{THREAD_ID}/",
+                params=params,
+                scope="ig_core"
+            )
             thread_data = response.get("thread", {})
             messages = thread_data.get("items", [])
 
@@ -297,7 +474,6 @@ def main():
 
             for msg in messages:
                 find_media_dicts_in_message(msg, dm_media_cache)
-
                 msg_str = str(msg)
                 found_codes = regex_url.findall(msg_str) + regex_dict.findall(msg_str)
 
@@ -328,6 +504,7 @@ def main():
         scraped_reels = 0
         scraped_posts = 0
         skipped_items = 0
+        restricted_items = 0
 
         for index, shortcode in enumerate(items_to_process, start=1):
             item_dir = os.path.join("downloads", shortcode)
@@ -341,7 +518,7 @@ def main():
                     ts_str, slides = fetch_media_via_api(cl, shortcode)
 
                 if not slides:
-                    raise ValueError(f"No downloadable media URLs found for {shortcode}")
+                    raise ItemAccessError(f"No downloadable media URLs found for {shortcode}")
 
                 for slide in slides:
                     base_filename = f"{shortcode}_{ts_str}{slide['suffix']}.jpg"
@@ -349,14 +526,13 @@ def main():
                     target_set = existing_reels_files if slide["is_video"] else existing_parent_files
                     target_label = "reels" if slide["is_video"] else "posts"
 
-                    # Pre-Upload Drive Duplicate Check BEFORE downloading media
                     if base_filename in target_set:
                         print(f"File {base_filename} already exists in Drive. Skipping duplicate download & upload.")
                         continue
 
                     if slide["is_video"]:
                         temp_mp4 = os.path.join(item_dir, f"temp{slide['suffix']}.mp4")
-                        download_url_to_file(slide["url"], temp_mp4)
+                        download_url_to_file(slide["url"], temp_mp4, user_agent=active_user_agent)
 
                         cap = cv2.VideoCapture(temp_mp4)
                         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -374,9 +550,8 @@ def main():
                         if not frame_saved or not os.path.exists(upload_path) or os.path.getsize(upload_path) == 0:
                             raise IOError(f"Failed to extract valid midpoint video frame for {shortcode}")
                     else:
-                        download_url_to_file(slide["url"], upload_path)
+                        download_url_to_file(slide["url"], upload_path, user_agent=active_user_agent)
 
-                    # Encode image and send to Google Apps Script Bridge
                     with open(upload_path, "rb") as img_f:
                         b64_content = base64.b64encode(img_f.read()).decode("utf-8")
 
@@ -395,7 +570,6 @@ def main():
                         else:
                             scraped_posts += 1
 
-                # Checkpoint shortcode immediately after all slides succeed
                 processed_shortcodes.add(shortcode)
                 save_database()
 
@@ -405,14 +579,18 @@ def main():
                     print(f"Pacing checkpoint ({index}/{total_items}): Resting for {cooldown:.1f}s...")
                     time.sleep(cooldown)
                 elif index < total_items:
-                    jitter = random.uniform(7.0, 15.0)
-                    time.sleep(jitter)
+                    time.sleep(random.uniform(7.0, 15.0))
 
-            except LoginRequired:
+            except (AuthHardStopError, RateLimitCooldownError):
                 raise
+            except ItemAccessError as access_err:
+                restricted_items += 1
+                print(f"Skipping restricted/unavailable item {shortcode} (marked processed): {access_err}")
+                processed_shortcodes.add(shortcode)
+                save_database()
             except Exception as item_err:
                 skipped_items += 1
-                print(f"Skipping {shortcode} due to error (will retry next run): {item_err}")
+                print(f"Transient item failure on {shortcode} (will retry next run): {item_err}")
                 time.sleep(random.uniform(10.0, 20.0))
             finally:
                 shutil.rmtree(item_dir, ignore_errors=True)
@@ -426,79 +604,138 @@ def main():
         PARENT_FOLDER_ID = summary_data.get("parent_id", PARENT_FOLDER_ID)
         total_drive_files = current_posts + current_reels
 
-        # --- 7. Final Capacity Calculation & Unconditional DM ---
+        # --- 7. Status DM Dispatch (Skip noisy zero-change DMs unless recovered) ---
         drive_link = f"drive.google.com/drive/folders/{PARENT_FOLDER_ID}"
+        recovery_banner = (
+            f"🔄 Auto-Recovered from previous issue ({recovered_from_status})!\n\n"
+            if recovered_from_status else ""
+        )
+        skipped_line = (
+            f"⚠️ Skipped: {skipped_items} transient, {restricted_items} restricted/deleted\n"
+            if (skipped_items or restricted_items) else ""
+        )
 
         success_msg = (
             f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
             f"✅ Session Completed!\n\n"
+            f"{recovery_banner}"
             f"Session Actions:\n"
             f"➕ New Downloads: {scraped_reels} Reels, {scraped_posts} Posts\n"
-            f"🗑️ Dupes Resolved: {total_dupes_removed}\n\n"
+            f"🗑️ Dupes Resolved: {total_dupes_removed}\n"
+            f"{skipped_line}\n"
             f"📊 Current Drive Capacity:\n"
             f"({current_reels} reels frames + {current_posts} posts = {total_drive_files} total currently in the drive)\n\n"
             f"🔗 Drive: {drive_link}"
         )
 
-        # Safe DM Dispatch: never fail the pipeline if Instagram restricts DM delivery
-        try:
-            robust_api_call(cl.direct_send, success_msg, thread_ids=[THREAD_ID])
-            print("Status DM sent successfully.")
-        except Exception as dm_err:
-            print(f"Warning: Could not deliver completion DM ({dm_err}). Continuing since uploads succeeded.")
+        should_dm = (scraped_reels + scraped_posts + total_dupes_removed > 0) or bool(recovered_from_status)
+        if should_dm:
+            dispatch_notification("SUCCESS", success_msg, state, cl=cl, ig_session_healthy=True)
+        else:
+            print("No new posts, reels, or duplicates found; skipping GC DM to reduce noise and API footprint.")
 
-        # Record healthy state
         state.update({
             "circuit_open": False,
             "session_hash": SESSION_HASH,
             "consecutive_failures": 0,
+            "cooldown_until_utc": None,
+            "alert_sent_for_incident": False,
             "last_run_status": "SUCCESS",
             "last_success_utc": datetime.now(timezone.utc).isoformat(),
-            "last_error": None
+            "last_error": None,
+            "last_error_code": None
         })
         save_json_atomic(STATE_FILE, state)
 
         write_github_summary(
             f"### ✅ Run #{RUN_NUMBER} Succeeded\n"
-            f"- **New Reels:** {scraped_reels}\n"
-            f"- **New Posts:** {scraped_posts}\n"
-            f"- **Drive Folder:** [Open in Google Drive](https://drive.google.com/drive/folders/{PARENT_FOLDER_ID})\n\n"
-            f"```\n{success_msg}\n```"
+            f"- **New Reels:** {scraped_reels} | **New Posts:** {scraped_posts} | **Dupes Removed:** {total_dupes_removed}\n"
+            f"- **Drive Folder:** [Open in Google Drive](https://drive.google.com/drive/folders/{PARENT_FOLDER_ID})\n"
         )
         print("Pipeline execution safely completed.")
 
+    except AuthHardStopError as auth_err:
+        print(f"\n🛑 HARD AUTH STOP ({auth_err.reason_code}): {auth_err.raw_message}\n")
+        state.update({
+            "circuit_open": True,
+            "session_hash": SESSION_HASH,
+            "consecutive_failures": state.get("consecutive_failures", 0) + 1,
+            "last_run_status": "AUTH_BLOCKED",
+            "last_error_code": auth_err.reason_code,
+            "last_error": auth_err.raw_message[:250]
+        })
+        action_guide = (
+            f"🤖 [IG-Scraper Alert] | Run #{RUN_NUMBER}\n"
+            f"🛑 Pipeline Paused (Circuit Breaker Tripped)\n\n"
+            f"What happened: Instagram rejected the session ({auth_err.reason_code}).\n"
+            f"Raw detail: {auth_err.raw_message[:140]}\n"
+            f"Auto-action taken: Halted immediately on attempt 1 (zero retries) to protect account & IP.\n\n"
+            f"Action Required:\n"
+            f"1. Log into the scraper account on home Wi-Fi & clear any security prompt.\n"
+            f"2. Run dump_session.py to export a fresh session_settings.json.\n"
+            f"3. Paste it into GitHub Secret SESSION_ID (pipeline auto-resets on next run)."
+        )
+        dispatch_notification("AUTH_HARD_STOP", action_guide, state, cl=None, ig_session_healthy=False)
+        save_json_atomic(STATE_FILE, state)
+        write_github_summary(f"### 🛑 Run #{RUN_NUMBER} — Auth Stop (`{auth_err.reason_code}`)\n```\n{action_guide}\n```")
+        raise
+
+    except RateLimitCooldownError as rl_err:
+        cooldown_until = (datetime.now(timezone.utc) + timedelta(hours=rl_err.cooldown_hours)).isoformat()
+        print(f"\n⏳ RATE LIMIT DETECTED: Entering {rl_err.cooldown_hours}h cooldown until {cooldown_until}\n")
+        state.update({
+            "circuit_open": False,
+            "cooldown_until_utc": cooldown_until,
+            "session_hash": SESSION_HASH,
+            "last_run_status": "COOLDOWN",
+            "last_error_code": "rate_limit",
+            "last_error": rl_err.raw_message[:250]
+        })
+        rl_msg = (
+            f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
+            f"⏳ Temporary Instagram Rate Limit Detected\n\n"
+            f"What happened: {rl_err.raw_message[:120]}\n"
+            f"Auto-recovery: Pausing scraping for {rl_err.cooldown_hours}h (until {cooldown_until[:16]} UTC).\n"
+            f"Action Required: None right now — bot will automatically resume after cooldown."
+        )
+        dispatch_notification("RATE_LIMIT_COOLDOWN", rl_msg, state, cl=None, ig_session_healthy=False)
+        save_json_atomic(STATE_FILE, state)
+        write_github_summary(f"### ⏳ Run #{RUN_NUMBER} — Auto-Cooldown ({rl_err.cooldown_hours}h)\n```\n{rl_msg}\n```")
+        sys.exit(0)
+
     except Exception as critical_error:
         err_text = str(critical_error)
+        is_drive_err = isinstance(critical_error, DriveBridgeError)
         print(f"\nCRITICAL PIPELINE FAILURE: {err_text}\n")
-
-        # Only trip circuit breaker immediately if Instagram itself rejected the session
-        is_ig_auth_error = isinstance(critical_error, (ClientForbiddenError, LoginRequired)) or (
-            "login_required" in err_text.lower() or "user_has_logged_out" in err_text.lower()
-        )
 
         state["session_hash"] = SESSION_HASH
         state["consecutive_failures"] = state.get("consecutive_failures", 0) + 1
         state["last_run_status"] = "FAILED"
-        state["last_error"] = err_text[:200]
+        state["last_error_code"] = "drive_bridge_error" if is_drive_err else type(critical_error).__name__
+        state["last_error"] = err_text[:250]
 
-        if is_ig_auth_error or state["consecutive_failures"] >= 3:
+        if state["consecutive_failures"] >= 3:
             state["circuit_open"] = True
-            print("🛑 Authentication failure or repeated crash detected. Tripping Circuit Breaker (CIRCUIT_OPEN = True).")
-            write_github_summary(
-                f"### ❌ Run #{RUN_NUMBER} Failed — Circuit Breaker Tripped\n"
-                f"**Reason:** `{err_text[:200]}`\n\n"
-                f"Future cron runs will pause automatically to protect your account until `SESSION_ID` is updated."
+            fail_msg = (
+                f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
+                f"❌ Pipeline Paused After 3 Consecutive Failures\n\n"
+                f"Reason ({state['last_error_code']}): {err_text[:140]}\n"
+                f"Auto-recovery: Retried 3 runs unsuccessfully; circuit breaker is now OPEN.\n"
+                f"Action Required: Inspect workflow logs and fix the underlying error."
             )
+            dispatch_notification("CIRCUIT_TRIPPED", fail_msg, state, cl=cl, ig_session_healthy=is_drive_err)
         else:
-            try:
-                if 'cl' in locals():
-                    error_msg = f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n❌ Scraping pipeline failed!\nReason: {err_text[:120]}"
-                    cl.direct_send(error_msg, thread_ids=[THREAD_ID])
-            except Exception as sos_err:
-                print(f"Could not send SOS DM: {sos_err}")
+            fail_msg = (
+                f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
+                f"⚠️ Temporary Failure ({state['consecutive_failures']}/3)\n\n"
+                f"Reason ({state['last_error_code']}): {err_text[:140]}\n"
+                f"Auto-recovery: Will automatically retry on the next scheduled run.\n"
+                f"Action Required: None unless this repeats 3 times."
+            )
+            dispatch_notification("TRANSIENT_FAILURE", fail_msg, state, cl=cl, ig_session_healthy=is_drive_err)
 
         save_json_atomic(STATE_FILE, state)
-        raise critical_error
+        raise
 
     finally:
         if os.path.exists("downloads"):
