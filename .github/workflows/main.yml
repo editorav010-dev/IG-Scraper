@@ -71,11 +71,11 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: requirements.txt
 
       - name: Install pinned dependencies
         if: steps.preflight.outputs.skip != 'true'
-        run: |
-          pip install instagrapi==3.2.26 curl_cffi==0.17.1 requests==2.34.2 opencv-python-headless==5.1.0.95
+        run: pip install -r requirements.txt
 
       - name: Connect to Tailscale
         if: steps.preflight.outputs.skip != 'true'
