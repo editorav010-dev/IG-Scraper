@@ -1,0 +1,4 @@
+instagrapi==3.2.26
+curl_cffi==0.17.1
+requests==2.34.2
+opencv-python-headless==5.1.0.95
