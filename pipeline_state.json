@@ -1,10 +1,10 @@
 {
   "circuit_open": false,
   "consecutive_failures": 0,
-  "last_run_status": "AUTH_BLOCKED",
+  "last_run_status": "SUCCESS",
   "last_error": null,
   "session_hash": "2a4fbbc68d4f6282",
-  "last_success_utc": "2026-12-08T18:33:59.182833+00:00",
+  "last_success_utc": "2026-12-31T14:48:03.983824+00:00",
   "cooldown_until_utc": null,
   "alert_sent_for_incident": false,
   "last_error_code": null
