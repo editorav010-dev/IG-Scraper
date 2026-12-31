@@ -28,7 +28,8 @@ RUN_URL = (
 DB_FILE = "processed_shortcodes.json"
 STATE_FILE = "pipeline_state.json"
 DEVICE_FILE = "device_profile.json"
-MAX_PAGES = 20  # Up to 400 messages (20 pages x 20 messages)
+MAX_PAGES = 20           # Up to 400 messages (20 pages x 20 messages)
+MAX_ITEMS_PER_RUN = 25   # Safe batch cap (~15-20 mins/run) to stay inside 25m CI timeout
 DEFAULT_COOLDOWN_HOURS = 12
 
 SESSION_HASH = hashlib.sha256(RAW_SESSION_INPUT.encode('utf-8')).hexdigest()[:16]
@@ -496,8 +497,14 @@ def main():
             time.sleep(random.uniform(4.0, 8.0))
 
         items_to_process.reverse()
+        total_discovered = len(items_to_process)
+        remaining_backlog = max(0, total_discovered - MAX_ITEMS_PER_RUN)
+        items_to_process = items_to_process[:MAX_ITEMS_PER_RUN]
         total_items = len(items_to_process)
-        print(f"Total genuinely new posts discovered: {total_items}. Starting downloads...")
+        print(
+            f"Total genuinely new posts discovered: {total_discovered}. "
+            f"Processing batch of {total_items} ({remaining_backlog} queued for next run)..."
+        )
 
         # --- 5. Isolated Download & Upload Pipeline ---
         os.makedirs("downloads", exist_ok=True)
@@ -614,6 +621,10 @@ def main():
             f"⚠️ Skipped: {skipped_items} transient, {restricted_items} restricted/deleted\n"
             if (skipped_items or restricted_items) else ""
         )
+        backlog_line = (
+            f"📦 Backlog Remaining: {remaining_backlog} items (auto-continues next run)\n"
+            if remaining_backlog > 0 else ""
+        )
 
         success_msg = (
             f"🤖 [Bot Auto-Reply] | Run #{RUN_NUMBER}\n"
@@ -622,7 +633,8 @@ def main():
             f"Session Actions:\n"
             f"➕ New Downloads: {scraped_reels} Reels, {scraped_posts} Posts\n"
             f"🗑️ Dupes Resolved: {total_dupes_removed}\n"
-            f"{skipped_line}\n"
+            f"{skipped_line}"
+            f"{backlog_line}\n"
             f"📊 Current Drive Capacity:\n"
             f"({current_reels} reels frames + {current_posts} posts = {total_drive_files} total currently in the drive)\n\n"
             f"🔗 Drive: {drive_link}"
@@ -649,6 +661,7 @@ def main():
 
         write_github_summary(
             f"### ✅ Run #{RUN_NUMBER} Succeeded\n"
+            f"- **Batch Processed:** {total_items}/{total_discovered} (**Backlog Remaining:** {remaining_backlog})\n"
             f"- **New Reels:** {scraped_reels} | **New Posts:** {scraped_posts} | **Dupes Removed:** {total_dupes_removed}\n"
             f"- **Drive Folder:** [Open in Google Drive](https://drive.google.com/drive/folders/{PARENT_FOLDER_ID})\n"
         )
